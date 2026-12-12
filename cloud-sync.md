@@ -16,7 +16,16 @@ Get the publishable key from **Project Settings → API Keys**; do not save
 secret keys or passwords in this file.
 To apply schema fixes, run the complete [`supabase/schema.sql`](./supabase/schema.sql)
 file again in this project's SQL Editor. It replaces the function definitions
-and policies without deleting inventory data.
+and policies without deleting inventory data. Apply the updated schema before
+using box conversions, GST bills, or editing records that have already synced.
+The schema stores product and line GST rates plus each party's state so purchase
+bills and sales invoices keep their tax details when synced. Seller name,
+address, GSTIN, and state are configured separately in each device's invoice
+settings and are not shared through Supabase.
+
+Products → **Stock availability** shows all products and their remaining
+quantities, including out-of-stock items. Purchase bills and sales invoices can
+be printed or saved as PDF from **All records**.
 
 ## Add users to this workspace
 

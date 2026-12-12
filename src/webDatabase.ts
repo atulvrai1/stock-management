@@ -65,6 +65,20 @@ function requiredText(value: unknown, label: string): string {
   return value.trim();
 }
 
+function validatePiecesPerBox(value: unknown, unit: string): number | null {
+  if (value == null || value === "") return null;
+  const count = finiteNumber(value, "Pieces per box", 1);
+  if (!Number.isInteger(count)) throw new Error("Pieces per box must be a whole number.");
+  if (!["pc", "pcs", "piece", "pieces"].includes(unit.trim().toLowerCase())) {
+    throw new Error("Set the stock unit to pieces to use box conversion.");
+  }
+  return count;
+}
+
+function isOpeningStockMovement(movement: Pick<LocalMovement, "reference" | "party">): boolean {
+  return movement.reference === "OPENING STOCK" && movement.party === "Opening balance";
+}
+
 function normalizeLines(value: unknown): LocalMovementLine[] {
   if (!Array.isArray(value) || value.length === 0) {
     throw new Error("Add at least one product line.");
@@ -72,20 +86,25 @@ function normalizeLines(value: unknown): LocalMovementLine[] {
   return value.map((entry) => {
     if (!entry || typeof entry !== "object") throw new Error("A movement line is invalid.");
     const line = entry as Record<string, unknown>;
-    const normalized = {
+    const normalized: LocalMovementLine = {
       productId: requiredText(line.productId, "Product"),
       quantity: finiteNumber(line.quantity, "Quantity", Number.MIN_VALUE),
       rate: finiteNumber(line.rate, "Rate"),
       discount: finiteNumber(line.discount ?? 0, "Discount"),
+      gstRate: finiteNumber(line.gstRate ?? 0, "GST rate"),
+      ...(line.entryQuantity == null ? {} : { entryQuantity: finiteNumber(line.entryQuantity, "Entered quantity", Number.MIN_VALUE) }),
+      ...(line.entryUnit == null ? {} : { entryUnit: requiredText(line.entryUnit, "Entered unit") }),
+      ...(line.entryRate == null ? {} : { entryRate: finiteNumber(line.entryRate, "Entered rate") }),
     };
     if (normalized.discount > 100) throw new Error("Discount must not exceed 100 percent.");
+    if ((normalized.gstRate ?? 0) > 100) throw new Error("GST rate must not exceed 100 percent.");
     return normalized;
   });
 }
 
 function movementTotal(lines: LocalMovementLine[]): number {
   return lines.reduce(
-    (sum, line) => sum + line.quantity * line.rate * (1 - line.discount / 100),
+    (sum, line) => sum + line.quantity * line.rate * (1 - line.discount / 100) * (1 + (line.gstRate ?? 0) / 100),
     0,
   );
 }
@@ -210,17 +229,21 @@ async function listOutbox(): Promise<LocalOutboxItem[]> {
 }
 
 async function addProduct(input: LocalProductInput): Promise<LocalInventoryData> {
+  const unit = requiredText(input.unit, "Unit");
   const product: LocalProduct = {
     id: crypto.randomUUID(),
     name: requiredText(input.name, "Product name"),
     hsn: typeof input.hsn === "string" ? input.hsn.trim() : "",
-    unit: requiredText(input.unit, "Unit"),
+    unit,
+    piecesPerBox: validatePiecesPerBox(input.piecesPerBox, unit),
+    gstRate: finiteNumber(input.gstRate ?? 0, "GST rate"),
     stock: 0,
     minStock: finiteNumber(input.minStock, "Reorder level"),
     purchaseRate: finiteNumber(input.purchaseRate ?? 0, "Purchase rate"),
     saleRate: finiteNumber(input.saleRate ?? 0, "Sale rate"),
     syncStatus: "pending",
   };
+  if ((product.gstRate ?? 0) > 100) throw new Error("GST rate must not exceed 100 percent.");
   const db = await openInventoryDatabase();
   const tx = db.transaction(["products", "outbox"], "readwrite");
   await runWriteTransaction(tx, async () => {
@@ -233,6 +256,8 @@ async function addProduct(input: LocalProductInput): Promise<LocalInventoryData>
         name: product.name,
         hsn: product.hsn,
         unit: product.unit,
+        piecesPerBox: product.piecesPerBox,
+        gstRate: product.gstRate,
         minStock: product.minStock,
         purchaseRate: product.purchaseRate,
         saleRate: product.saleRate,
@@ -258,6 +283,7 @@ async function recordMovement(
     date,
     reference: typeof input.reference === "string" ? input.reference.trim() : "",
     party: typeof input.party === "string" ? input.party.trim() : "",
+    partyState: typeof input.partyState === "string" ? input.partyState.trim() : "",
     lines,
     total: movementTotal(lines),
     syncStatus: "pending",
@@ -296,8 +322,8 @@ async function recordMovement(
         ...product,
         stock: product.stock + (type === "in" ? quantity : -quantity),
         ...(type === "in"
-          ? { purchaseRate: latestLine.rate }
-          : { saleRate: latestLine.rate }),
+          ? isOpeningStockMovement(movement) ? {} : { purchaseRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }
+          : { saleRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }),
       });
     }
     await tx.objectStore("outbox").add({
@@ -309,6 +335,7 @@ async function recordMovement(
         date: movement.date,
         reference: movement.reference,
         party: movement.party,
+        partyState: movement.partyState,
         total: movement.total,
         lines: movement.lines,
       },
@@ -316,6 +343,113 @@ async function recordMovement(
       error: null,
       createdAt: new Date().toISOString(),
     });
+  });
+  return getData(db);
+}
+
+async function updateMovement(
+  id: string,
+  input: LocalMovementInput,
+): Promise<LocalInventoryData> {
+  const movementId = requiredText(id, "Movement ID");
+  const date = requiredText(input.date, "Date");
+  const lines = normalizeLines(input.lines);
+  const db = await openInventoryDatabase();
+  const tx = db.transaction(["products", "movements", "outbox"], "readwrite");
+  const products = tx.objectStore("products");
+  const movements = tx.objectStore("movements");
+  await runWriteTransaction(tx, async () => {
+    const previous = await movements.get(movementId);
+    if (!previous) throw new Error("The movement to edit was not found.");
+    const affected = new Map<string, number>();
+    for (const line of previous.lines) {
+      affected.set(line.productId, (affected.get(line.productId) ?? 0)
+        - (previous.type === "in" ? line.quantity : -line.quantity));
+    }
+    for (const line of lines) {
+      affected.set(line.productId, (affected.get(line.productId) ?? 0)
+        + (previous.type === "in" ? line.quantity : -line.quantity));
+    }
+
+    const nextProducts = new Map<string, LocalProduct>();
+    for (const [productId, adjustment] of affected) {
+      const product = await products.get(productId);
+      if (!product) throw new Error("A product in this movement no longer exists.");
+      const stock = product.stock + adjustment;
+      if (stock < -1e-8) {
+        throw new Error(`Not enough ${product.name} in stock. Available after this correction: ${Math.max(0, stock)} ${product.unit}.`);
+      }
+      nextProducts.set(productId, { ...product, stock: Math.max(0, stock) });
+    }
+
+    const reference = typeof input.reference === "string" ? input.reference.trim() : "";
+    const party = typeof input.party === "string" ? input.party.trim() : "";
+    const partyState = typeof input.partyState === "string" ? input.partyState.trim() : "";
+    const movement: LocalMovement = {
+      ...previous,
+      date,
+      reference,
+      party,
+      partyState,
+      lines,
+      total: movementTotal(lines),
+      syncStatus: "pending",
+    };
+    await movements.put(movement);
+    if (!(previous.type === "in" && isOpeningStockMovement(movement))) {
+      for (const productId of new Set(lines.map((line) => line.productId))) {
+        const product = nextProducts.get(productId);
+        const latestLine = [...lines].reverse().find((line) => line.productId === productId);
+        if (!product || !latestLine) throw new Error("A movement product could not be updated.");
+        await products.put({
+          ...product,
+          ...(previous.type === "in"
+            ? { purchaseRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }
+            : { saleRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }),
+        });
+      }
+    }
+    for (const [productId, product] of nextProducts) {
+      if (!lines.some((line) => line.productId === productId)) await products.put(product);
+    }
+
+    const [outboxRows, outboxKeys] = await Promise.all([
+      tx.objectStore("outbox").getAll(),
+      tx.objectStore("outbox").getAllKeys(),
+    ]);
+    const existingIndex = outboxRows.findIndex((item) =>
+      item.operation === "movement" && item.entityId === movementId);
+    const payload = {
+      id: movement.id,
+      type: movement.type,
+      date: movement.date,
+      reference: movement.reference,
+      party: movement.party,
+      partyState: movement.partyState,
+      total: movement.total,
+      lines: movement.lines,
+      replaceExisting: true,
+    };
+    if (existingIndex >= 0) {
+      const key = outboxKeys[existingIndex];
+      if (typeof key !== "number") throw new Error("The browser sync queue has an invalid ID.");
+      await tx.objectStore("outbox").put({
+        ...outboxRows[existingIndex],
+        payload,
+        status: "pending",
+        error: null,
+        createdAt: new Date().toISOString(),
+      }, key);
+    } else {
+      await tx.objectStore("outbox").add({
+        operation: "movement",
+        entityId: movementId,
+        payload,
+        status: "pending",
+        error: null,
+        createdAt: new Date().toISOString(),
+      });
+    }
   });
   return getData(db);
 }
@@ -360,17 +494,21 @@ async function markOutbox(
 }
 
 function productFromPayload(payload: Record<string, unknown>, id: string, status: LocalSyncStatus): LocalProduct {
-  return {
+  const product: LocalProduct = {
     id,
     name: requiredText(payload.name, "Product name"),
     hsn: typeof payload.hsn === "string" ? payload.hsn : "",
     unit: requiredText(payload.unit, "Unit"),
+    piecesPerBox: validatePiecesPerBox(payload.piecesPerBox, requiredText(payload.unit, "Unit")),
+    gstRate: finiteNumber(payload.gstRate ?? 0, "GST rate"),
     stock: 0,
     minStock: finiteNumber(payload.minStock, "Reorder level"),
     purchaseRate: finiteNumber(payload.purchaseRate ?? 0, "Purchase rate"),
     saleRate: finiteNumber(payload.saleRate ?? 0, "Sale rate"),
     syncStatus: status,
   };
+  if ((product.gstRate ?? 0) > 100) throw new Error("GST rate must not exceed 100 percent.");
+  return product;
 }
 
 function movementFromPayload(
@@ -387,6 +525,7 @@ function movementFromPayload(
     date: requiredText(payload.date, "Movement date"),
     reference: typeof payload.reference === "string" ? payload.reference : "",
     party: typeof payload.party === "string" ? payload.party : "",
+    partyState: typeof payload.partyState === "string" ? payload.partyState : "",
     lines,
     total: movementTotal(lines),
     syncStatus: status,
@@ -429,7 +568,45 @@ async function replaceFromCloud(snapshot: CloudSnapshot): Promise<LocalInventory
 
       const movement = movementFromPayload(item.payload, item.entityId, item.status);
       if (cloudMovementIds.has(item.entityId)) {
-        await outbox.put({ ...item, status: "synced", error: null }, item.id);
+        if (item.payload.replaceExisting !== true) {
+          await outbox.put({ ...item, status: "synced", error: null }, item.id);
+          continue;
+        }
+        const cloudMovement = snapshot.movements.find((entry) => entry.id === item.entityId);
+        if (!cloudMovement) throw new Error("The cloud movement to update was not found.");
+        const adjustments = new Map<string, number>();
+        for (const line of cloudMovement.lines) {
+          adjustments.set(line.productId, (adjustments.get(line.productId) ?? 0)
+            + (cloudMovement.type === "in" ? -line.quantity : line.quantity));
+        }
+        for (const line of movement.lines) {
+          adjustments.set(line.productId, (adjustments.get(line.productId) ?? 0)
+            + (movement.type === "in" ? line.quantity : -line.quantity));
+        }
+        let conflict = "";
+        for (const [productId, adjustment] of adjustments) {
+          const product = await products.get(productId);
+          if (!product) {
+            conflict = "A product in the edited movement is not available in the cloud workspace.";
+            break;
+          }
+          const stock = product.stock + adjustment;
+          if (stock < -1e-8) {
+            conflict = `The correction would leave ${product.name} stock below zero.`;
+            break;
+          }
+        }
+        if (conflict) {
+          await movements.put({ ...movement, syncStatus: "conflict" });
+          await outbox.put({ ...item, status: "conflict", error: conflict }, item.id);
+          continue;
+        }
+        await movements.put({ ...movement, syncStatus: "pending" });
+        for (const [productId, adjustment] of adjustments) {
+          const product = await products.get(productId);
+          if (!product) throw new Error("A product in the edited movement is not available.");
+          await products.put({ ...product, stock: Math.max(0, product.stock + adjustment) });
+        }
         continue;
       }
 
@@ -473,8 +650,8 @@ async function replaceFromCloud(snapshot: CloudSnapshot): Promise<LocalInventory
           ...product,
           stock: product.stock + (movement.type === "in" ? quantity : -quantity),
           ...(movement.type === "in"
-            ? { purchaseRate: latestLine.rate }
-            : { saleRate: latestLine.rate }),
+            ? isOpeningStockMovement(movement) ? {} : { purchaseRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }
+            : { saleRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }),
         });
       }
     }
@@ -495,12 +672,15 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
       name: requiredText(entry.name, "Product name"),
       hsn: typeof entry.hsn === "string" ? entry.hsn : "",
       unit: requiredText(entry.unit, "Unit"),
+      piecesPerBox: validatePiecesPerBox(entry.piecesPerBox, requiredText(entry.unit, "Unit")),
+      gstRate: finiteNumber(entry.gstRate ?? 0, "GST rate"),
       stock: finiteNumber(entry.stock, "Stock"),
       minStock: finiteNumber(entry.minStock, "Reorder level"),
       purchaseRate: finiteNumber(entry.purchaseRate, "Purchase rate"),
       saleRate: finiteNumber(entry.saleRate, "Sale rate"),
       syncStatus: "pending",
     };
+    if ((product.gstRate ?? 0) > 100) throw new Error("GST rate must not exceed 100 percent.");
     productIds.set(oldId, product.id);
     return product;
   });
@@ -520,6 +700,7 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
       date: requiredText(entry.date, "Movement date"),
       reference: typeof entry.reference === "string" ? entry.reference : "",
       party: typeof entry.party === "string" ? entry.party : "",
+      partyState: typeof entry.partyState === "string" ? entry.partyState : "",
       lines,
       total: movementTotal(lines),
       syncStatus: "pending" as const,
@@ -543,6 +724,8 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
           name: product.name,
           hsn: product.hsn,
           unit: product.unit,
+          piecesPerBox: product.piecesPerBox,
+          gstRate: product.gstRate,
           minStock: product.minStock,
           purchaseRate: product.purchaseRate,
           saleRate: product.saleRate,
@@ -575,8 +758,8 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
           ...product,
           stock: product.stock + (movement.type === "in" ? quantity : -quantity),
           ...(movement.type === "in"
-            ? { purchaseRate: latestLine.rate }
-            : { saleRate: latestLine.rate }),
+            ? isOpeningStockMovement(movement) ? {} : { purchaseRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }
+            : { saleRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }),
         });
       }
       await tx.objectStore("outbox").add({
@@ -588,6 +771,7 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
           date: movement.date,
           reference: movement.reference,
           party: movement.party,
+          partyState: movement.partyState,
           total: movement.total,
           lines: movement.lines,
         },
@@ -616,6 +800,7 @@ export async function createWebStockApi(): Promise<StockApi> {
     }),
     addProduct,
     recordMovement,
+    updateMovement,
     saveCloudConfig,
     listOutbox,
     markOutbox,

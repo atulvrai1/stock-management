@@ -12,6 +12,8 @@ type LocalProduct = {
   name: string;
   hsn: string;
   unit: string;
+  piecesPerBox?: number | null;
+  gstRate?: number;
   stock: number;
   minStock: number;
   purchaseRate: number;
@@ -24,6 +26,10 @@ type LocalMovementLine = {
   quantity: number;
   rate: number;
   discount: number;
+  gstRate?: number;
+  entryQuantity?: number;
+  entryUnit?: string;
+  entryRate?: number;
 };
 
 type LocalMovement = {
@@ -32,6 +38,7 @@ type LocalMovement = {
   date: string;
   reference: string;
   party: string;
+  partyState?: string;
   total: number;
   syncStatus: LocalSyncStatus;
   lines: LocalMovementLine[];
@@ -64,6 +71,7 @@ type StockApi = {
   getInitialState: () => Promise<{ data: LocalInventoryData; config: CloudConfig }>;
   addProduct: (product: LocalProductInput) => Promise<LocalInventoryData>;
   recordMovement: (type: StockMovementType, entry: LocalMovementInput) => Promise<LocalInventoryData>;
+  updateMovement: (id: string, entry: LocalMovementInput) => Promise<LocalInventoryData>;
   saveCloudConfig: (config: CloudConfig) => Promise<CloudConfig>;
   listOutbox: () => Promise<LocalOutboxItem[]>;
   markOutbox: (id: number, status: LocalSyncStatus, error?: string | null) => Promise<LocalInventoryData>;

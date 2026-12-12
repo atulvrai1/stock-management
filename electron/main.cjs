@@ -34,6 +34,7 @@ function registerInventoryHandlers() {
   }));
   ipcMain.handle("stock:add-product", (_event, product) => inventoryDb.addProduct(db, product));
   ipcMain.handle("stock:record-movement", (_event, type, entry) => inventoryDb.recordMovement(db, type, entry));
+  ipcMain.handle("stock:update-movement", (_event, id, entry) => inventoryDb.updateMovement(db, id, entry));
   ipcMain.handle("stock:save-cloud-config", (_event, config) => inventoryDb.saveConfig(db, config));
   ipcMain.handle("stock:list-outbox", () => inventoryDb.listOutbox(db, true));
   ipcMain.handle("stock:mark-outbox", (_event, id, status, error) =>
