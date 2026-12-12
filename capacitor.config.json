@@ -1,0 +1,8 @@
+{
+  "appId": "com.stockmanagement.app",
+  "appName": "Stock Management",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}
