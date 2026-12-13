@@ -1,4 +1,5 @@
 type StockMovementType = "in" | "out";
+type LocalPaymentMode = "" | "upi" | "cash" | "other";
 type LocalSyncStatus = "pending" | "synced" | "conflict";
 
 type CloudConfig = {
@@ -32,6 +33,16 @@ type LocalMovementLine = {
   entryRate?: number;
 };
 
+type LocalPaymentHistoryEntry = {
+  id: string;
+  date: string;
+  amount: number;
+  paymentMode: LocalPaymentMode;
+  otherPaymentMethod?: string;
+  entryType?: "balance_adjustment" | "account_payment";
+  note?: string;
+};
+
 type LocalMovement = {
   id: string;
   type: StockMovementType;
@@ -39,6 +50,22 @@ type LocalMovement = {
   reference: string;
   party: string;
   partyState?: string;
+  consignee?: string;
+  paymentMode?: LocalPaymentMode;
+  otherPaymentMethod?: string;
+  amountPaid?: number;
+  paymentHistory?: LocalPaymentHistoryEntry[];
+  creditNoteNo?: string;
+  eWayBillNo?: string;
+  originalInvoiceNo?: string;
+  originalInvoiceDate?: string;
+  otherReferences?: string;
+  buyerOrderNo?: string;
+  buyerOrderDate?: string;
+  dispatchDocNo?: string;
+  dispatchedThrough?: string;
+  destination?: string;
+  termsOfDelivery?: string;
   total: number;
   syncStatus: LocalSyncStatus;
   lines: LocalMovementLine[];
@@ -50,7 +77,11 @@ type LocalInventoryData = {
 };
 
 type LocalProductInput = Omit<LocalProduct, "id" | "stock" | "syncStatus">;
-type LocalMovementInput = Omit<LocalMovement, "id" | "type" | "total" | "syncStatus">;
+type LocalMovementInput = Omit<LocalMovement, "id" | "type" | "total" | "syncStatus" | "paymentHistory"> & {
+  paymentDate?: string;
+  balanceAdjustment?: { amount: number; date: string; note?: string };
+  accountPayment?: { amount: number; date: string; note?: string };
+};
 
 type LocalOutboxItem = {
   id: number;
@@ -70,6 +101,7 @@ type CloudSnapshot = {
 type StockApi = {
   getInitialState: () => Promise<{ data: LocalInventoryData; config: CloudConfig }>;
   addProduct: (product: LocalProductInput) => Promise<LocalInventoryData>;
+  updateProduct: (id: string, product: LocalProductInput) => Promise<LocalInventoryData>;
   recordMovement: (type: StockMovementType, entry: LocalMovementInput) => Promise<LocalInventoryData>;
   updateMovement: (id: string, entry: LocalMovementInput) => Promise<LocalInventoryData>;
   saveCloudConfig: (config: CloudConfig) => Promise<CloudConfig>;

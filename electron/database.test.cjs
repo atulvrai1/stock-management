@@ -13,6 +13,7 @@ const {
   openDatabase,
   recordMovement,
   replaceFromCloud,
+  updateProduct,
   updateMovement,
 } = require("./database.cjs");
 
@@ -61,7 +62,7 @@ test("persists products and stock movements across database reopen", (t) => {
   assert.equal(result.movements.length, 2);
 });
 
-test("persists GST rates and party state and stores GST-inclusive movement totals", (t) => {
+test("keeps purchase GST rates and party state while storing GST-inclusive totals", (t) => {
   const db = createTestDatabase(t);
   const product = addProduct(db, {
     name: "Taxable item",
@@ -77,14 +78,259 @@ test("persists GST rates and party state and stores GST-inclusive movement total
     reference: "BILL-12",
     party: "Supplier",
     partyState: "Maharashtra",
+    consignee: "Ship-to recipient",
+    paymentMode: "upi",
+    amountPaid: 50,
+    creditNoteNo: "CN-31",
+    eWayBillNo: "EW-42",
+    originalInvoiceNo: "ORIG-12",
+    originalInvoiceDate: "2026-12-10",
+    buyerOrderNo: "PO-12",
+    termsOfDelivery: "Deliver promptly",
     lines: [{ productId: product.id, quantity: 2, rate: 100, discount: 10, gstRate: 12 }],
   });
 
   assert.equal(result.movements[0].partyState, "Maharashtra");
+  assert.equal(result.movements[0].consignee, "Ship-to recipient");
+  assert.equal(result.movements[0].paymentMode, "upi");
+  assert.equal(result.movements[0].amountPaid, 50);
+  assert.equal(result.movements[0].creditNoteNo, "CN-31");
+  assert.equal(result.movements[0].eWayBillNo, "EW-42");
+  assert.equal(result.movements[0].originalInvoiceNo, "ORIG-12");
+  assert.equal(result.movements[0].buyerOrderNo, "PO-12");
+  assert.equal(result.movements[0].termsOfDelivery, "Deliver promptly");
   assert.equal(result.movements[0].lines[0].gstRate, 12);
   assert.ok(Math.abs(result.movements[0].total - 201.6) < 1e-8);
   assert.equal(result.products[0].gstRate, 12);
   assert.equal(listOutbox(db).find((item) => item.operation === "movement").payload.partyState, "Maharashtra");
+  assert.equal(listOutbox(db).find((item) => item.operation === "movement").payload.consignee, "Ship-to recipient");
+  assert.equal(listOutbox(db).find((item) => item.operation === "movement").payload.amountPaid, 50);
+  assert.equal(listOutbox(db).find((item) => item.operation === "movement").payload.creditNoteNo, "CN-31");
+  assert.equal(listOutbox(db).find((item) => item.operation === "movement").payload.eWayBillNo, "EW-42");
+  assert.throws(() => recordMovement(db, "in", {
+    date: "2026-12-13",
+    party: "Supplier",
+    paymentMode: "upi",
+    amountPaid: 300,
+    lines: [{ productId: product.id, quantity: 2, rate: 100, discount: 10, gstRate: 12 }],
+  }), /cannot exceed the rounded invoice total/);
+});
+
+test("keeps dated payment entries when a purchase receives another payment", (t) => {
+  const db = createTestDatabase(t);
+  const product = addProduct(db, {
+    name: "Payment history item",
+    hsn: "",
+    unit: "pcs",
+    minStock: 0,
+    purchaseRate: 0,
+    saleRate: 0,
+  }).products[0];
+  const purchase = recordMovement(db, "in", {
+    date: "2026-12-10",
+    paymentDate: "2026-12-10",
+    reference: "BILL-PAY",
+    party: "Supplier A",
+    paymentMode: "cash",
+    amountPaid: 20,
+    lines: [{ productId: product.id, quantity: 1, rate: 100, discount: 0 }],
+  }).movements[0];
+
+  const updated = updateMovement(db, purchase.id, {
+    date: purchase.date,
+    paymentDate: "2026-12-12",
+    reference: purchase.reference,
+    party: purchase.party,
+    paymentMode: "upi",
+    amountPaid: 60,
+    lines: [{ productId: product.id, quantity: 1, rate: 100, discount: 0 }],
+  }).movements[0];
+
+  assert.deepEqual(updated.paymentHistory.map(({ date, amount, paymentMode }) => ({ date, amount, paymentMode })), [
+    { date: "2026-12-10", amount: 20, paymentMode: "cash" },
+    { date: "2026-12-12", amount: 40, paymentMode: "upi" },
+  ]);
+  assert.deepEqual(listOutbox(db).find((item) => item.entityId === purchase.id).payload.paymentHistory, updated.paymentHistory);
+});
+
+test("persists dated balance adjustments separately from buyer payments", (t) => {
+  const db = createTestDatabase(t);
+  const product = addProduct(db, {
+    name: "Balance adjustment item",
+    hsn: "",
+    unit: "pcs",
+    minStock: 0,
+    purchaseRate: 0,
+    saleRate: 0,
+  }).products[0];
+  recordMovement(db, "in", {
+    date: "2026-12-01",
+    party: "Supplier A",
+    lines: [{ productId: product.id, quantity: 1, rate: 10, discount: 0 }],
+  });
+  const sale = recordMovement(db, "out", {
+    date: "2026-12-02",
+    paymentDate: "2026-12-02",
+    reference: "INV-ADJUST",
+    party: "Customer A",
+    paymentMode: "cash",
+    amountPaid: 20,
+    lines: [{ productId: product.id, quantity: 1, rate: 100, discount: 0 }],
+  }).movements.find((movement) => movement.reference === "INV-ADJUST");
+
+  const updated = updateMovement(db, sale.id, {
+    date: sale.date,
+    paymentDate: "2026-12-03",
+    reference: sale.reference,
+    party: sale.party,
+    paymentMode: sale.paymentMode,
+    amountPaid: sale.amountPaid,
+    balanceAdjustment: { amount: 15, date: "2026-12-03", note: "Opening amount correction" },
+    lines: sale.lines,
+  }).movements.find((movement) => movement.id === sale.id);
+
+  assert.equal(updated.amountPaid, sale.amountPaid);
+  assert.equal(updated.paymentHistory[1].entryType, "balance_adjustment");
+  assert.equal(updated.paymentHistory[1].amount, 15);
+  assert.equal(updated.paymentHistory[1].date, "2026-12-03");
+  assert.equal(updated.paymentHistory[1].note, "Opening amount correction");
+  assert.deepEqual(listOutbox(db).find((item) => item.entityId === sale.id).payload.paymentHistory, updated.paymentHistory);
+});
+
+test("persists account-level payments without changing invoice payment totals", (t) => {
+  const db = createTestDatabase(t);
+  const product = addProduct(db, {
+    name: "Account payment item",
+    hsn: "",
+    unit: "pcs",
+    minStock: 0,
+    purchaseRate: 0,
+    saleRate: 0,
+  }).products[0];
+  const sale = recordMovement(db, "in", {
+    date: "2026-12-02",
+    reference: "INV-ACCOUNT-PAYMENT",
+    party: "Supplier A",
+    amountPaid: 20,
+    lines: [{ productId: product.id, quantity: 1, rate: 100, discount: 0 }],
+  }).movements.find((movement) => movement.reference === "INV-ACCOUNT-PAYMENT");
+
+  const updated = updateMovement(db, sale.id, {
+    date: sale.date,
+    paymentDate: "2026-12-03",
+    reference: sale.reference,
+    party: sale.party,
+    amountPaid: sale.amountPaid,
+    accountPayment: { amount: 30, date: "2026-12-03", note: "Cash received" },
+    lines: sale.lines,
+  }).movements.find((movement) => movement.id === sale.id);
+
+  assert.equal(updated.amountPaid, sale.amountPaid);
+  assert.equal(updated.paymentHistory[1].entryType, "account_payment");
+  assert.equal(updated.paymentHistory[1].amount, 30);
+  assert.equal(updated.paymentHistory[1].note, "Cash received");
+  assert.deepEqual(listOutbox(db).find((item) => item.entityId === sale.id).payload.paymentHistory, updated.paymentHistory);
+});
+
+test("rounds both 9% sales tax components equally before totaling", (t) => {
+  const db = createTestDatabase(t);
+  const product = addProduct(db, {
+    name: "Rounding item",
+    hsn: "",
+    unit: "pcs",
+    gstRate: 5,
+    minStock: 0,
+    purchaseRate: 0,
+    saleRate: 0,
+  }).products[0];
+  recordMovement(db, "in", {
+    date: "2026-12-12",
+    reference: "PUR-ROUND",
+    party: "Supplier",
+    lines: [{ productId: product.id, quantity: 1, rate: 0, discount: 0 }],
+  });
+
+  const sale = recordMovement(db, "out", {
+    date: "2026-12-12",
+    reference: "SALE-ROUND",
+    party: "Customer",
+    lines: [{ productId: product.id, quantity: 1, rate: 34722.5, discount: 0 }],
+  }).movements.find((movement) => movement.type === "out");
+
+  assert.equal(sale.lines[0].gstRate, 18);
+  assert.equal(sale.total, 40972.56);
+});
+
+test("edits product details without changing recorded stock or queued history", (t) => {
+  const db = createTestDatabase(t);
+  const product = addProduct(db, {
+    name: "Original item",
+    hsn: "1000",
+    unit: "pcs",
+    minStock: 1,
+    purchaseRate: 0,
+    saleRate: 0,
+  }).products[0];
+  const withStock = recordMovement(db, "in", {
+    date: "2026-12-10",
+    reference: "PUR-1",
+    party: "Supplier",
+    lines: [{ productId: product.id, quantity: 12, rate: 5, discount: 0 }],
+  });
+  for (const item of listOutbox(db)) markOutbox(db, item.id, "synced");
+
+  const updated = updateProduct(db, product.id, {
+    name: "Updated item",
+    hsn: "2000",
+    unit: "pcs",
+    piecesPerBox: 6,
+    gstRate: 18,
+    minStock: 3,
+    purchaseRate: 6,
+    saleRate: 8,
+  });
+  assert.deepEqual(
+    {
+      name: updated.products[0].name,
+      hsn: updated.products[0].hsn,
+      piecesPerBox: updated.products[0].piecesPerBox,
+      gstRate: updated.products[0].gstRate,
+      minStock: updated.products[0].minStock,
+      stock: updated.products[0].stock,
+      purchaseRate: updated.products[0].purchaseRate,
+      saleRate: updated.products[0].saleRate,
+    },
+    {
+      name: "Updated item",
+      hsn: "2000",
+      piecesPerBox: 6,
+      gstRate: 18,
+      minStock: 3,
+      stock: 12,
+      purchaseRate: 6,
+      saleRate: 8,
+    },
+  );
+  assert.equal(updated.movements[0].reference, "PUR-1");
+  assert.equal(listOutbox(db).find((item) => item.payload.replaceExisting).payload.saleRate, 8);
+  assert.throws(() => updateProduct(db, product.id, {
+    name: "Updated item",
+    hsn: "2000",
+    unit: "boxes",
+    piecesPerBox: null,
+    gstRate: 18,
+    minStock: 3,
+    purchaseRate: 6,
+    saleRate: 8,
+  }), /stock unit cannot be changed/);
+
+  const merged = replaceFromCloud(db, {
+    products: [{ ...withStock.products[0], syncStatus: "synced" }],
+    movements: withStock.movements.map((movement) => ({ ...movement, syncStatus: "synced" })),
+  });
+  assert.equal(merged.products[0].name, "Updated item");
+  assert.equal(merged.products[0].stock, 12);
+  assert.equal(merged.products[0].syncStatus, "pending");
 });
 
 test("stores box-entered movements in pieces without treating opening stock as a purchase rate", (t) => {
@@ -140,7 +386,9 @@ test("stores box-entered movements in pieces without treating opening stock as a
   });
   assert.equal(sale.products[0].stock, 12);
   assert.equal(sale.products[0].saleRate, 10);
-  assert.equal(sale.movements[0].total, 120);
+  assert.equal(sale.movements[0].total, 141.6);
+  assert.equal(sale.movements[0].lines[0].gstRate, 18);
+  assert.equal(sale.products[0].gstRate, 0);
 });
 
 test("requires a whole-piece product unit for box conversion", (t) => {
@@ -208,6 +456,48 @@ test("migrates existing SQLite tables with no packaging or entered-unit columns"
     gstRate: 0,
   });
   assert.equal(result.movements[0].partyState, "");
+  assert.equal(result.movements[0].consignee, "");
+  assert.equal(result.movements[0].amountPaid, 15);
+});
+
+test("recalculates legacy sale totals without changing recorded payments or product GST", (t) => {
+  const db = createTestDatabase(t);
+  const product = addProduct(db, {
+    name: "Legacy sale item",
+    hsn: "",
+    unit: "pcs",
+    gstRate: 12,
+    minStock: 0,
+    purchaseRate: 0,
+    saleRate: 100,
+  }).products[0];
+  recordMovement(db, "in", {
+    date: "2026-12-11",
+    reference: "PUR-OLD",
+    party: "Supplier",
+    lines: [{ productId: product.id, quantity: 1, rate: 50, discount: 0, gstRate: 12 }],
+  });
+  const sale = recordMovement(db, "out", {
+    date: "2026-12-12",
+    reference: "OLD-SALE",
+    party: "Customer",
+    amountPaid: 118,
+    lines: [{ productId: product.id, quantity: 1, rate: 100, discount: 0 }],
+  }).movements[0];
+  const directory = path.dirname(db.name);
+  db.prepare("UPDATE movement_lines SET gst_rate = 28 WHERE movement_id = ?").run(sale.id);
+  db.prepare("UPDATE movements SET total = 128, amount_paid = 128 WHERE id = ?").run(sale.id);
+  db.prepare("DELETE FROM app_settings WHERE key = 'migration.sales-gst-18'").run();
+  db.close();
+
+  const reopened = openDatabase(directory);
+  t.after(() => { if (reopened.open) reopened.close(); });
+  const result = getData(reopened);
+  const migratedSale = result.movements.find((movement) => movement.id === sale.id);
+  assert.equal(migratedSale.lines[0].gstRate, 18);
+  assert.equal(migratedSale.total, 118);
+  assert.equal(migratedSale.amountPaid, 128);
+  assert.equal(result.products[0].gstRate, 12);
 });
 
 test("rejects an oversell without recording a partial movement", (t) => {
@@ -259,6 +549,7 @@ test("editing a movement updates its record, stock, and queued sync payload", (t
     date: "2026-12-11",
     reference: "OUT-1",
     party: "Customer",
+    consignee: "Ship-to recipient",
     lines: [{ productId: product.id, quantity: 4, rate: 15, discount: 0 }],
   }).movements[0];
 
@@ -266,15 +557,18 @@ test("editing a movement updates its record, stock, and queued sync payload", (t
     date: "2026-12-12",
     reference: "OUT-1-CORRECTED",
     party: "Customer",
+    consignee: "Updated recipient",
     lines: [{ productId: product.id, quantity: 5, rate: 16, discount: 0 }],
   });
   const updatedSale = edited.movements.find((movement) => movement.id === sale.id);
   assert.equal(edited.products[0].stock, 5);
   assert.equal(updatedSale.date, "2026-12-12");
   assert.equal(updatedSale.reference, "OUT-1-CORRECTED");
-  assert.equal(updatedSale.total, 80);
+  assert.equal(updatedSale.consignee, "Updated recipient");
+  assert.equal(updatedSale.total, 94.4);
   const saleQueueItem = listOutbox(db).find((item) => item.entityId === sale.id);
   assert.equal(saleQueueItem.payload.replaceExisting, true);
+  assert.equal(saleQueueItem.payload.consignee, "Updated recipient");
   assert.equal(saleQueueItem.payload.lines[0].quantity, 5);
 });
 

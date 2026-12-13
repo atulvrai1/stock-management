@@ -25,6 +25,13 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
+import {
+  buildPartyLedger,
+  buildPartyOutstandingSummary,
+  getMovementDueAmount,
+  getPartyNames,
+  type PartyLedgerKind,
+} from "./partyLedger";
 
 type MovementType = StockMovementType;
 type Page = "overview" | "products" | "availability" | "in" | "out" | "history";
@@ -35,8 +42,14 @@ type SavedData = LocalInventoryData;
 
 const emptyData: SavedData = { products: [], movements: [] };
 const emptyCloudConfig: CloudConfig = { supabaseUrl: "", supabaseAnonKey: "", organizationId: "" };
-type BusinessSettings = { name: string; address: string; gstin: string; state: string };
-const emptyBusinessSettings: BusinessSettings = { name: "", address: "", gstin: "", state: "" };
+type BusinessSettings = { name: string; address: string; gstin: string; state: string; stateCode: string };
+const emptyBusinessSettings: BusinessSettings = {
+  name: "SHREE KHATU SHYAM ENTERPRISES",
+  address: "C/O.SRI ARBIND KUMAR SAH, SORA KOTHI VILLAGE,\nRUIYA MAHADEV, FATUHA PO, FATWAH, PATNA, BIHAR",
+  gstin: "10NERPK7211D1ZL",
+  state: "Bihar",
+  stateCode: "10",
+};
 const businessSettingsStorageKey = "stock-management-business-settings";
 
 function readBusinessSettings(): BusinessSettings {
@@ -49,10 +62,17 @@ function readBusinessSettings(): BusinessSettings {
     || !("address" in value) || typeof value.address !== "string"
     || !("gstin" in value) || typeof value.gstin !== "string"
     || !("state" in value) || typeof value.state !== "string"
+    || ("stateCode" in value && typeof value.stateCode !== "string")
   ) {
     throw new Error("Saved seller invoice details are invalid. Re-enter them in invoice settings.");
   }
-  return { name: value.name, address: value.address, gstin: value.gstin, state: value.state };
+  return {
+    name: value.name,
+    address: value.address,
+    gstin: value.gstin,
+    state: value.state,
+    stateCode: "stateCode" in value && typeof value.stateCode === "string" ? value.stateCode : "",
+  };
 }
 
 function messageFromError(error: unknown): string {
@@ -109,7 +129,7 @@ async function fetchCloudSnapshot(client: SupabaseClient, organizationId: string
       .select("id, name, hsn, unit, pieces_per_box, gst_rate, stock, min_stock, purchase_rate, sale_rate")
       .eq("organization_id", organizationId),
     client.from("stock_movements")
-      .select("id, type, movement_date, reference, party, party_state, total")
+      .select("id, type, movement_date, reference, party, party_state, consignee, payment_mode, other_payment_method, amount_paid, payment_history, credit_note_no, e_way_bill_no, original_invoice_no, original_invoice_date, other_references, buyer_order_no, buyer_order_date, dispatch_doc_no, dispatched_through, destination, terms_of_delivery, total")
       .eq("organization_id", organizationId)
       .order("movement_date", { ascending: false }),
     client.from("stock_movement_lines")
@@ -117,7 +137,12 @@ async function fetchCloudSnapshot(client: SupabaseClient, organizationId: string
       .eq("organization_id", organizationId),
   ]);
   if (productsResponse.error) throw productsResponse.error;
-  if (movementsResponse.error) throw movementsResponse.error;
+  if (movementsResponse.error) {
+    if (movementsResponse.error.code === "42703" || movementsResponse.error.message.includes("payment_history")) {
+      throw new Error("Run supabase/payment-history-migration.sql in Supabase SQL Editor before syncing date-wise payment history.");
+    }
+    throw movementsResponse.error;
+  }
   if (linesResponse.error) throw linesResponse.error;
 
   const linesByMovement = new Map<string, LocalMovementLine[]>();
@@ -157,6 +182,22 @@ async function fetchCloudSnapshot(client: SupabaseClient, organizationId: string
       reference: row.reference,
       party: row.party,
       partyState: row.party_state ?? "",
+      consignee: row.consignee ?? "",
+      paymentMode: row.payment_mode ?? "",
+      otherPaymentMethod: row.other_payment_method ?? "",
+      amountPaid: Number(row.amount_paid ?? Math.round(Number(row.total))),
+      paymentHistory: normalizeCloudPaymentHistory(row.payment_history),
+      creditNoteNo: row.credit_note_no ?? "",
+      eWayBillNo: row.e_way_bill_no ?? "",
+      originalInvoiceNo: row.original_invoice_no ?? "",
+      originalInvoiceDate: row.original_invoice_date ?? "",
+      otherReferences: row.other_references ?? "",
+      buyerOrderNo: row.buyer_order_no ?? "",
+      buyerOrderDate: row.buyer_order_date ?? "",
+      dispatchDocNo: row.dispatch_doc_no ?? "",
+      dispatchedThrough: row.dispatched_through ?? "",
+      destination: row.destination ?? "",
+      termsOfDelivery: row.terms_of_delivery ?? "",
       total: Number(row.total),
       syncStatus: "synced",
       lines: linesByMovement.get(row.id) ?? [],
@@ -169,6 +210,44 @@ function isPermanentSyncError(error: { code?: string; status?: number }): boolea
     || error.status === 400;
 }
 
+function normalizeCloudPaymentHistory(value: unknown): LocalPaymentHistoryEntry[] {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error("Cloud payment history is invalid.");
+  return value.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error("A cloud payment history entry is invalid.");
+    }
+    const record = entry as Record<string, unknown>;
+    if (typeof record.id !== "string" || !record.id.trim() || typeof record.date !== "string" || !record.date.trim()) {
+      throw new Error("A cloud payment history entry is missing its ID or date.");
+    }
+    const amount = Number(record.amount);
+    if (!Number.isFinite(amount) || Math.abs(amount) < 1e-8) {
+      throw new Error("A cloud payment history entry has an invalid amount.");
+    }
+    const paymentMode = typeof record.paymentMode === "string" ? record.paymentMode.trim().toLowerCase() : "";
+    if (!["", "upi", "cash", "other"].includes(paymentMode)) {
+      throw new Error("A cloud payment history entry has an invalid payment mode.");
+    }
+    if (record.entryType != null && !["balance_adjustment", "account_payment"].includes(String(record.entryType))) {
+      throw new Error("A cloud payment history entry has an invalid entry type.");
+    }
+    if (record.note != null && typeof record.note !== "string") {
+      throw new Error("A cloud payment history note must be text.");
+    }
+    return {
+      id: record.id.trim(),
+      date: record.date.trim(),
+      amount: Math.round((amount + Number.EPSILON) * 100) / 100,
+      paymentMode: paymentMode as LocalPaymentMode,
+      otherPaymentMethod: typeof record.otherPaymentMethod === "string" ? record.otherPaymentMethod.trim() : "",
+      ...(record.entryType === "balance_adjustment" ? { entryType: "balance_adjustment" as const } : {}),
+      ...(record.entryType === "account_payment" ? { entryType: "account_payment" as const } : {}),
+      ...(typeof record.note === "string" ? { note: record.note.trim() } : {}),
+    };
+  });
+}
+
 async function sendOutboxItem(
   client: SupabaseClient,
   organizationId: string,
@@ -176,17 +255,33 @@ async function sendOutboxItem(
 ): Promise<void> {
   if (item.operation === "product") {
     const product = item.payload as Partial<Product>;
-    const { error } = await client.from("products").upsert({
-      id: product.id,
-      organization_id: organizationId,
+    const productDetails = {
       name: product.name,
       hsn: product.hsn ?? "",
       unit: product.unit,
       pieces_per_box: product.piecesPerBox ?? null,
       gst_rate: product.gstRate ?? 0,
       min_stock: product.minStock,
-    }, { onConflict: "id", ignoreDuplicates: true });
-    if (error) throw error;
+      purchase_rate: product.purchaseRate ?? 0,
+      sale_rate: product.saleRate ?? 0,
+    };
+    if (!product.id) throw new Error("A queued product has no ID.");
+    if (item.payload.replaceExisting === true) {
+      const { data, error } = await client.from("products").update(productDetails)
+        .eq("id", product.id)
+        .eq("organization_id", organizationId)
+        .select("id")
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) throw new Error("The product to update was not found in the cloud workspace.");
+    } else {
+      const { error } = await client.from("products").upsert({
+        id: product.id,
+        organization_id: organizationId,
+        ...productDetails,
+      }, { onConflict: "id", ignoreDuplicates: true });
+      if (error) throw error;
+    }
     return;
   }
 
@@ -204,6 +299,23 @@ async function sendOutboxItem(
     p_party: movement.party ?? "",
     p_party_state: movement.partyState ?? "",
     p_replace_existing: replaceExisting,
+    p_consignee: movement.consignee ?? "",
+    p_invoice_details: {
+      payment_mode: movement.paymentMode ?? "",
+      other_payment_method: movement.otherPaymentMethod ?? "",
+      amount_paid: movement.amountPaid ?? 0,
+      credit_note_no: movement.creditNoteNo ?? "",
+      e_way_bill_no: movement.eWayBillNo ?? "",
+      original_invoice_no: movement.originalInvoiceNo ?? "",
+      original_invoice_date: movement.originalInvoiceDate ?? "",
+      other_references: movement.otherReferences ?? "",
+      buyer_order_no: movement.buyerOrderNo ?? "",
+      buyer_order_date: movement.buyerOrderDate ?? "",
+      dispatch_doc_no: movement.dispatchDocNo ?? "",
+      dispatched_through: movement.dispatchedThrough ?? "",
+      destination: movement.destination ?? "",
+      terms_of_delivery: movement.termsOfDelivery ?? "",
+    },
     p_lines: movement.lines.map((line) => ({
       product_id: line.productId,
       quantity: line.quantity,
@@ -216,6 +328,20 @@ async function sendOutboxItem(
     })),
   });
   if (error) throw error;
+
+  if (Array.isArray(movement.paymentHistory)) {
+    const { error: paymentHistoryError } = await client.rpc("set_stock_movement_payment_history", {
+      p_organization_id: organizationId,
+      p_id: movement.id,
+      p_payment_history: movement.paymentHistory,
+    });
+    if (paymentHistoryError) {
+      if (paymentHistoryError.code === "PGRST202" || paymentHistoryError.message.includes("set_stock_movement_payment_history")) {
+        throw new Error("Run supabase/payment-history-migration.sql in Supabase SQL Editor before syncing date-wise payment history.");
+      }
+      throw paymentHistoryError;
+    }
+  }
 }
 
 function currency(value: number): string {
@@ -226,8 +352,75 @@ function currency(value: number): string {
   }).format(value);
 }
 
+function amountInWords(value: number): string {
+  const ones = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+  const teens = ["Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen", "Eighteen", "Nineteen"];
+  const tens = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"];
+  const scales = ["", "Thousand", "Lakh", "Crore", "Arab", "Kharab", "Neel", "Padma"];
+
+  function underThousand(number: number): string {
+    const words: string[] = [];
+    if (number >= 100) {
+      words.push(`${ones[Math.floor(number / 100)]} Hundred`);
+      number %= 100;
+    }
+    if (number >= 20) {
+      words.push(tens[Math.floor(number / 10)]);
+      number %= 10;
+    } else if (number >= 10) {
+      words.push(teens[number - 10]);
+      return words.join(" ");
+    }
+    if (number > 0) words.push(ones[number]);
+    return words.join(" ");
+  }
+
+  let remainder = Math.round(Math.abs(value));
+  if (!Number.isSafeInteger(remainder)) {
+    throw new RangeError("Total amount is too large to convert to words.");
+  }
+  if (remainder === 0) return "Rupees Zero Only";
+
+  const groups: string[] = [];
+  let scaleIndex = 0;
+  while (remainder > 0) {
+    const groupSize = scaleIndex === 0 ? 1000 : 100;
+    const group = remainder % groupSize;
+    if (group > 0) {
+      const scale = scales[scaleIndex];
+      if (scale === undefined) throw new RangeError("Total amount is too large to convert to words.");
+      groups.unshift([underThousand(group), scale].filter(Boolean).join(" "));
+    }
+    remainder = Math.floor(remainder / groupSize);
+    scaleIndex += 1;
+  }
+
+  return `Rupees ${value < 0 ? "Minus " : ""}${groups.join(" ")} Only`;
+}
+
 function amountForLine(line: MovementLine): number {
   return taxableAmountForLine(line) + gstAmountForLine(line);
+}
+
+function allocateMovementDueToLines(movement: Movement): { lineAmounts: number[]; unallocatedAmount: number } {
+  const dueCents = Math.round(getMovementDueAmount(movement) * 100);
+  const weights = movement.lines.map((line) => Math.max(0, amountForLine(line)));
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  if (totalWeight === 0) {
+    return { lineAmounts: weights.map(() => 0), unallocatedAmount: dueCents / 100 };
+  }
+
+  let cumulativeWeight = 0;
+  let allocatedCents = 0;
+  const lineAmounts = weights.map((weight, index) => {
+    cumulativeWeight += weight;
+    const lineCents = index === weights.length - 1
+      ? dueCents - allocatedCents
+      : Math.round(dueCents * cumulativeWeight / totalWeight) - allocatedCents;
+    allocatedCents += lineCents;
+    return lineCents / 100;
+  });
+  return { lineAmounts, unallocatedAmount: 0 };
 }
 
 function taxableAmountForLine(line: MovementLine): number {
@@ -238,24 +431,27 @@ function gstAmountForLine(line: MovementLine): number {
   return taxableAmountForLine(line) * (line.gstRate ?? 0) / 100;
 }
 
+function roundCurrency(amount: number): number {
+  return Math.round((amount + Number.EPSILON) * 100) / 100;
+}
+
 function normalizeNumericDraft(value: string): string {
   return value.replace(/^0+(?=\d)/, "").replace(/^0+(?=\.)/, "0");
 }
 
-function calculateMovementTotals(lines: MovementLine[]) {
-  const subtotal = lines.reduce((sum, line) => sum + taxableAmountForLine(line), 0);
-  const gst = lines.reduce((sum, line) => sum + gstAmountForLine(line), 0);
-  return { subtotal, gst, total: subtotal + gst };
-}
-
-function splitGst(amount: number, sellerState: string, partyState: string) {
-  if (!sellerState.trim() || !partyState.trim()) {
-    return { cgst: 0, sgst: 0, igst: 0, combined: amount };
-  }
-  if (sellerState.trim().toLocaleLowerCase() === partyState.trim().toLocaleLowerCase()) {
-    return { cgst: amount / 2, sgst: amount / 2, igst: 0, combined: 0 };
-  }
-  return { cgst: 0, sgst: 0, igst: amount, combined: 0 };
+function calculateMovementTotals(lines: MovementLine[], type: MovementType) {
+  const rawGross = lines.reduce((sum, line) => sum + line.quantity * line.rate, 0);
+  const rawSubtotal = lines.reduce((sum, line) => sum + taxableAmountForLine(line), 0);
+  const gross = type === "out" ? roundCurrency(rawGross) : rawGross;
+  const subtotal = type === "out" ? roundCurrency(rawSubtotal) : rawSubtotal;
+  const discount = type === "out" ? roundCurrency(gross - subtotal) : gross - subtotal;
+  const cgst = type === "out" ? roundCurrency(subtotal * 0.09) : 0;
+  const sgst = cgst;
+  const gst = type === "out"
+    ? cgst + sgst
+    : lines.reduce((sum, line) => sum + gstAmountForLine(line), 0);
+  const total = type === "out" ? roundCurrency(subtotal + gst) : subtotal + gst;
+  return { gross, discount, subtotal, gst, cgst, sgst, total };
 }
 
 function entryFactor(product: Product, unit: string): number {
@@ -287,6 +483,15 @@ function formatDate(value: string): string {
   }).format(new Date(`${value}T00:00:00`));
 }
 
+function formatInvoiceDate(value: string): string {
+  if (!value) return "—";
+  return new Intl.DateTimeFormat("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "2-digit",
+  }).format(new Date(`${value}T00:00:00`)).replace(/\s+/g, "-");
+}
+
 function todayLocal(): string {
   const today = new Date();
   const month = String(today.getMonth() + 1).padStart(2, "0");
@@ -307,6 +512,7 @@ function App() {
   const [activePage, setActivePage] = useState<Page>("overview");
   const [modal, setModal] = useState<"product" | MovementType | "bulk" | null>(null);
   const [editingMovement, setEditingMovement] = useState<Movement | null>(null);
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [billMovement, setBillMovement] = useState<Movement | null>(null);
   const [billSettingsOpen, setBillSettingsOpen] = useState(false);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings>(emptyBusinessSettings);
@@ -499,6 +705,28 @@ function App() {
     if (sessionEmail) void syncNow();
   }
 
+  async function saveProduct(product: LocalProductInput) {
+    if (!editingProduct) {
+      await addProduct(product);
+      return;
+    }
+    setSavedData(await window.stockApi.updateProduct(editingProduct.id, product));
+    setEditingProduct(null);
+    setModal(null);
+    setNotice("Product updated. It will sync when you are signed in and online.");
+    if (sessionEmail) void syncNow();
+  }
+
+  function startAddingProduct() {
+    setEditingProduct(null);
+    setModal("product");
+  }
+
+  function startEditingProduct(product: Product) {
+    setEditingProduct(product);
+    setModal("product");
+  }
+
   async function addMovement(type: MovementType, entry: LocalMovementInput) {
     setSavedData(await window.stockApi.recordMovement(type, entry));
     setModal(null);
@@ -525,6 +753,36 @@ function App() {
     setModal(null);
     setEditingMovement(null);
     setNotice(`${movement.type === "in" ? "Purchase" : "Sale"} record updated.`);
+    if (sessionEmail) void syncNow();
+  }
+
+  async function recordPartyPayment(movement: Movement, amount: number, date: string, note: string) {
+    const entry: LocalMovementInput = {
+      date: movement.date,
+      reference: movement.reference,
+      party: movement.party,
+      partyState: movement.partyState ?? "",
+      consignee: movement.consignee ?? "",
+      paymentMode: movement.paymentMode ?? "",
+      otherPaymentMethod: movement.otherPaymentMethod ?? "",
+      amountPaid: movement.amountPaid ?? Math.round(movement.total),
+      paymentDate: date,
+      accountPayment: { amount, date, note },
+      creditNoteNo: movement.creditNoteNo ?? "",
+      eWayBillNo: movement.eWayBillNo ?? "",
+      originalInvoiceNo: movement.originalInvoiceNo ?? "",
+      originalInvoiceDate: movement.originalInvoiceDate ?? "",
+      otherReferences: movement.otherReferences ?? "",
+      buyerOrderNo: movement.buyerOrderNo ?? "",
+      buyerOrderDate: movement.buyerOrderDate ?? "",
+      dispatchDocNo: movement.dispatchDocNo ?? "",
+      dispatchedThrough: movement.dispatchedThrough ?? "",
+      destination: movement.destination ?? "",
+      termsOfDelivery: movement.termsOfDelivery ?? "",
+      lines: movement.lines,
+    };
+    setSavedData(await window.stockApi.updateMovement(movement.id, entry));
+    setNotice("Payment recorded and the remaining amount due was updated.");
     if (sessionEmail) void syncNow();
   }
 
@@ -556,9 +814,13 @@ function App() {
       address: settings.address.trim(),
       gstin: settings.gstin.trim().toUpperCase(),
       state: settings.state.trim(),
+      stateCode: settings.stateCode.trim(),
     };
     if (normalized.gstin && !/^[0-9A-Z]{15}$/.test(normalized.gstin)) {
       throw new Error("GSTIN must contain 15 letters or numbers.");
+    }
+    if (normalized.stateCode && !/^\d{1,2}$/.test(normalized.stateCode)) {
+      throw new Error("State code must contain one or two digits.");
     }
     window.localStorage.setItem(businessSettingsStorageKey, JSON.stringify(normalized));
     setBusinessSettings(normalized);
@@ -797,11 +1059,13 @@ function App() {
               todayPurchaseCount={todaysPurchases.length}
               todaySalesTotal={todaySalesTotal}
               todaySalesCount={todaysSales.length}
-              onAddProduct={() => setModal("product")}
+              onAddProduct={startAddingProduct}
               onStockIn={() => openMovement("in")}
               onStockOut={() => openMovement("out")}
               onViewProducts={() => setActivePage("products")}
+              onViewAvailability={() => setActivePage("availability")}
               onViewHistory={() => setActivePage("history")}
+              onOpenDueMovement={startEditingMovement}
             />
           )}
           {activePage === "products" && (
@@ -809,7 +1073,8 @@ function App() {
               products={visibleProducts}
               search={search}
               onSearch={setSearch}
-              onAdd={() => setModal("product")}
+              onAdd={startAddingProduct}
+              onEdit={startEditingProduct}
               onStockAvailability={() => setActivePage("availability")}
               onViewHistory={setHistoryProduct}
             />
@@ -818,6 +1083,7 @@ function App() {
           {activePage === "history" && (
             <HistoryPage
               movements={visibleMovements}
+              allMovements={movements}
               products={products}
               search={search}
               onSearch={setSearch}
@@ -825,6 +1091,7 @@ function App() {
               onStockOut={() => openMovement("out")}
               onEdit={startEditingMovement}
               onPrintBill={setBillMovement}
+              onRecordPayment={recordPartyPayment}
             />
           )}
           {(activePage === "in" || activePage === "out") && (
@@ -843,14 +1110,18 @@ function App() {
       </main>
 
       {modal === "product" && (
-        <ProductModal onClose={() => setModal(null)} onSave={addProduct} />
+        <ProductModal
+          product={editingProduct ?? undefined}
+          onClose={() => { setModal(null); setEditingProduct(null); }}
+          onSave={saveProduct}
+        />
       )}
       {modal === "bulk" && (
         <BulkOpeningModal
           products={products}
           movements={movements}
           onClose={() => setModal(null)}
-          onAddProduct={() => setModal("product")}
+          onAddProduct={startAddingProduct}
           onSave={addOpeningStock}
         />
       )}
@@ -929,7 +1200,9 @@ function Overview({
   onStockIn,
   onStockOut,
   onViewProducts,
+  onViewAvailability,
   onViewHistory,
+  onOpenDueMovement,
 }: {
   products: Product[];
   movements: Movement[];
@@ -943,11 +1216,40 @@ function Overview({
   onStockIn: () => void;
   onStockOut: () => void;
   onViewProducts: () => void;
+  onViewAvailability: () => void;
   onViewHistory: () => void;
+  onOpenDueMovement: (movement: Movement) => void;
 }) {
+  const [selectedDueType, setSelectedDueType] = useState<MovementType | null>(null);
+  const [expandedOverviewSections, setExpandedOverviewSections] = useState<Record<string, boolean>>({});
+  function toggleOverviewSection(section: string) {
+    setExpandedOverviewSections((current) => ({ ...current, [section]: !current[section] }));
+  }
   const recent = [...movements]
     .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id))
     .slice(0, 5);
+  const availableProducts = products.filter((product) => product.stock > 0).length;
+  const lowStockProducts = lowStock.length - outOfStock.length;
+  const stockTotals = new Map<string, { unit: string; quantity: number }>();
+  for (const product of products) {
+    const key = product.unit.trim().toLocaleLowerCase();
+    const current = stockTotals.get(key);
+    stockTotals.set(key, {
+      unit: current?.unit ?? product.unit,
+      quantity: (current?.quantity ?? 0) + product.stock,
+    });
+  }
+  const stockByUnit = [...stockTotals.values()].filter((item) => item.quantity > 0);
+  const outstandingSummary = buildPartyOutstandingSummary(movements);
+  const dueMovements = movements
+    .filter((movement) => outstandingSummary.movementIds.has(movement.id))
+    .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
+  const dueFromBuyers = outstandingSummary.dueFromBuyers;
+  const dueToSuppliers = outstandingSummary.dueToSuppliers;
+  const visibleDueMovements = selectedDueType
+    ? dueMovements.filter((movement) => movement.type === selectedDueType)
+    : dueMovements;
+
   return (
     <>
       <div className="page-heading heading-with-action">
@@ -994,35 +1296,82 @@ function Overview({
         />
       </section>
 
-      <section className="quick-actions">
-        <div className="quick-copy">
-          <div className="quick-icon"><ArrowRight size={18} /></div>
-          <div>
-            <strong>Update your stock</strong>
-            <p>A purchase adds stock. A sale removes stock.</p>
+      <OverviewPanel
+        id="stock-availability"
+        title="Current stock availability"
+        description="On-hand quantities grouped by unit"
+        expanded={Boolean(expandedOverviewSections.stockAvailability)}
+        onToggle={() => toggleOverviewSection("stockAvailability")}
+        className="stock-summary-panel"
+        action={<button className="text-button" type="button" onClick={onViewAvailability}>
+          View all stock <ArrowRight size={15} />
+        </button>}
+      >
+        <div className="stock-summary-content">
+          <div className="stock-summary-counts">
+            <div className="stock-summary-count">
+              <strong>{availableProducts.toLocaleString("en-IN")}</strong>
+              <span>Products available</span>
+            </div>
+            <div className="stock-summary-count">
+              <strong>{lowStockProducts.toLocaleString("en-IN")}</strong>
+              <span>Low stock</span>
+            </div>
+            <div className="stock-summary-count">
+              <strong>{outOfStock.length.toLocaleString("en-IN")}</strong>
+              <span>Out of stock</span>
+            </div>
+          </div>
+          <div className="stock-summary-units">
+            <strong>Quantity on hand</strong>
+            {stockByUnit.length > 0 ? (
+              <div className="stock-unit-list">
+                {stockByUnit.map(({ unit, quantity }) => (
+                  <span className="stock-unit-total" key={unit.toLocaleLowerCase()}>
+                    <b>{new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(quantity)}</b>
+                    <small>{unit}</small>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="stock-summary-empty">No quantities currently available.</span>
+            )}
           </div>
         </div>
-        <div className="quick-buttons">
-          <button type="button" className="button button-soft-green" onClick={onStockIn}>
-            <ArrowDownLeft size={16} /> Record purchase
-          </button>
-          <button type="button" className="button button-soft-blue" onClick={onStockOut}>
-            <ArrowUpRight size={16} /> Record sale
-          </button>
-        </div>
-      </section>
+      </OverviewPanel>
 
-      <div className="overview-grid">
-        <section className="panel recent-panel">
-          <div className="panel-heading">
-            <div>
-              <h2>Recent stock activity</h2>
-              <p>Your latest stock entries</p>
-            </div>
-            <button className="text-button" type="button" onClick={onViewHistory}>
-              View all <ArrowRight size={15} />
+      <OverviewPanel
+        id="stock-actions"
+        title="Update your stock"
+        description="A purchase adds stock. A sale removes stock."
+        expanded={Boolean(expandedOverviewSections.stockActions)}
+        onToggle={() => toggleOverviewSection("stockActions")}
+        className="quick-actions-panel"
+      >
+        <div className="quick-actions overview-quick-actions">
+          <div className="quick-buttons">
+            <button type="button" className="button button-soft-green" onClick={onStockIn}>
+              <ArrowDownLeft size={16} /> Record purchase
+            </button>
+            <button type="button" className="button button-soft-blue" onClick={onStockOut}>
+              <ArrowUpRight size={16} /> Record sale
             </button>
           </div>
+        </div>
+      </OverviewPanel>
+
+      <div className="overview-grid">
+        <OverviewPanel
+          id="recent-activity"
+          title="Recent stock activity"
+          description="Your latest stock entries"
+          expanded={Boolean(expandedOverviewSections.recentActivity)}
+          onToggle={() => toggleOverviewSection("recentActivity")}
+          className="recent-panel"
+          action={<button className="text-button" type="button" onClick={onViewHistory}>
+              View all <ArrowRight size={15} />
+          </button>}
+        >
           {recent.length === 0 ? (
             <EmptyState
               icon={<ClipboardList size={21} />}
@@ -1032,18 +1381,19 @@ function Overview({
           ) : (
             <MovementTable movements={recent} products={products} />
           )}
-        </section>
+        </OverviewPanel>
 
-        <section className="panel low-stock-panel">
-          <div className="panel-heading">
-            <div>
-              <h2>Restock reminders</h2>
-              <p>Products at or below their reorder level</p>
-            </div>
-            <button className="icon-button" type="button" onClick={onViewProducts} aria-label="View products">
+        <OverviewPanel
+          id="restock-reminders"
+          title="Restock reminders"
+          description="Products at or below their reorder level"
+          expanded={Boolean(expandedOverviewSections.restockReminders)}
+          onToggle={() => toggleOverviewSection("restockReminders")}
+          className="low-stock-panel"
+          action={<button className="icon-button" type="button" onClick={onViewProducts} aria-label="View products">
               <ArrowRight size={17} />
-            </button>
-          </div>
+          </button>}
+        >
           {lowStock.length === 0 ? (
             <div className="stock-all-good">
               <div className="all-good-icon"><Check size={19} /></div>
@@ -1067,9 +1417,207 @@ function Overview({
               ))}
             </div>
           )}
-        </section>
+        </OverviewPanel>
       </div>
+
+      <OverviewPanel
+        id="outstanding-balances"
+        title="Outstanding balances"
+        description="Unpaid amounts for sales and purchases"
+        expanded={Boolean(expandedOverviewSections.outstandingBalances)}
+        onToggle={() => toggleOverviewSection("outstandingBalances")}
+        className="outstanding-panel"
+      >
+        <div className="outstanding-panel-content">
+          <div className="outstanding-totals">
+            <button
+              className={`outstanding-total-button${selectedDueType === "out" ? " is-selected" : ""}`}
+              type="button"
+              aria-pressed={selectedDueType === "out"}
+              aria-controls="outstanding-details"
+              onClick={() => setSelectedDueType((current) => current === "out" ? null : "out")}
+            >
+              <small>Due from buyers</small><strong>{currency(dueFromBuyers)}</strong>
+            </button>
+            <button
+              className={`outstanding-total-button${selectedDueType === "in" ? " is-selected" : ""}`}
+              type="button"
+              aria-pressed={selectedDueType === "in"}
+              aria-controls="outstanding-details"
+              onClick={() => setSelectedDueType((current) => current === "in" ? null : "in")}
+            >
+              <small>Due to suppliers</small><strong>{currency(dueToSuppliers)}</strong>
+            </button>
+          </div>
+          {dueMovements.length === 0 ? (
+          <div className="outstanding-empty">
+            <Check size={17} />
+            <span>No outstanding balances.</span>
+          </div>
+          ) : selectedDueType && visibleDueMovements.length === 0 ? (
+          <div className="outstanding-empty" id="outstanding-details">
+            <Check size={17} />
+            <span>No outstanding balances {selectedDueType === "out" ? "from buyers" : "to suppliers"}.</span>
+          </div>
+          ) : (
+          <div className="outstanding-details" id="outstanding-details" aria-live="polite">
+            {selectedDueType && (
+              <div className="outstanding-details-heading">
+                <strong>{selectedDueType === "out" ? "Buyer due details" : "Supplier due details"}</strong>
+                <span>Bill amounts are allocated by product value; account adjustments may appear as balance credits.</span>
+              </div>
+            )}
+            <div className="table-scroll outstanding-table-scroll">
+              {selectedDueType ? (
+                <table className="outstanding-table outstanding-detail-table">
+                  <thead><tr><th>ENTRY</th><th>BUYER / SUPPLIER</th><th>PRODUCT</th><th>QUANTITY</th><th className="align-right">PRODUCT VALUE</th><th className="align-right">AMOUNT DUE / CREDIT</th></tr></thead>
+                  <tbody>{visibleDueMovements.flatMap((movement) => {
+                    const { lineAmounts, unallocatedAmount } = allocateMovementDueToLines(movement);
+                    const rows = movement.lines.map((line, index) => {
+                      const product = products.find((item) => item.id === line.productId);
+                      return (
+                        <tr key={`${movement.id}-${index}`}>
+                          <td data-label="ENTRY">
+                            <span className={`movement-badge ${movement.type === "out" ? "badge-out" : "badge-in"}`}>
+                              {movement.type === "out" ? "SALE" : "PURCHASE"}
+                            </span>
+                            <small>{movement.reference ? `${movement.reference} · ` : ""}{formatDate(movement.date)}</small>
+                          </td>
+                          <td data-label={selectedDueType === "out" ? "BUYER" : "SUPPLIER"}>{movement.party || "Not provided"}</td>
+                          <td data-label="PRODUCT">{product?.name ?? "Deleted product"}</td>
+                          <td data-label="QUANTITY">{movementLineQuantity(line, product)}</td>
+                          <td className="align-right" data-label="PRODUCT VALUE">{currency(amountForLine(line))}</td>
+                          <td className={`align-right outstanding-due${lineAmounts[index] < 0 ? " outstanding-credit" : ""}`} data-label={lineAmounts[index] < 0 ? "BALANCE CREDIT" : "AMOUNT DUE"}>
+                            <button
+                              className="outstanding-due-button"
+                              type="button"
+                              onClick={() => onOpenDueMovement(movement)}
+                              aria-label={`Open ${movement.type === "out" ? "sale" : "purchase"} for ${movement.party || "party not provided"}; ${product?.name ?? "product"} has ${currency(Math.abs(lineAmounts[index]))} ${lineAmounts[index] < 0 ? "balance credit" : "due"}`}
+                              title="Open this record to review or update its payment"
+                            >
+                              {currency(lineAmounts[index])}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    });
+                    if (Math.abs(unallocatedAmount) > 0.001 || movement.lines.length === 0) {
+                      rows.push(
+                        <tr key={`${movement.id}-unallocated`}>
+                          <td data-label="ENTRY">
+                            <span className={`movement-badge ${movement.type === "out" ? "badge-out" : "badge-in"}`}>
+                              {movement.type === "out" ? "SALE" : "PURCHASE"}
+                            </span>
+                            <small>{movement.reference ? `${movement.reference} · ` : ""}{formatDate(movement.date)}</small>
+                          </td>
+                          <td data-label={selectedDueType === "out" ? "BUYER" : "SUPPLIER"}>{movement.party || "Not provided"}</td>
+                          <td data-label="PRODUCT">{movement.lines.length === 0 ? "Product details unavailable" : "Unallocated balance"}</td>
+                          <td data-label="QUANTITY">—</td>
+                          <td className="align-right" data-label="PRODUCT VALUE">—</td>
+                          <td className={`align-right outstanding-due${unallocatedAmount < 0 ? " outstanding-credit" : ""}`} data-label={unallocatedAmount < 0 ? "BALANCE CREDIT" : "AMOUNT DUE"}>
+                            <button
+                              className="outstanding-due-button"
+                              type="button"
+                              onClick={() => onOpenDueMovement(movement)}
+                              aria-label={`Open ${movement.type === "out" ? "sale" : "purchase"} for ${movement.party || "party not provided"}; ${currency(Math.abs(unallocatedAmount || getMovementDueAmount(movement)))} ${unallocatedAmount < 0 ? "balance credit" : "unallocated due"}`}
+                              title="Open this record to review or update its payment"
+                            >
+                              {currency(unallocatedAmount || getMovementDueAmount(movement))}
+                            </button>
+                          </td>
+                        </tr>,
+                      );
+                    }
+                    return rows;
+                  })}</tbody>
+                </table>
+              ) : (
+                <table className="outstanding-table">
+                  <thead><tr><th>ENTRY</th><th>BUYER / SUPPLIER</th><th>PRODUCTS</th><th className="align-right">AMOUNT DUE / CREDIT</th></tr></thead>
+                  <tbody>{dueMovements.map((movement) => {
+                    const dueAmount = getMovementDueAmount(movement);
+                    const productNames = [...new Set(movement.lines.map((line) =>
+                      products.find((product) => product.id === line.productId)?.name ?? "Deleted product",
+                    ))].join(", ");
+                    return (
+                      <tr key={movement.id}>
+                        <td data-label="ENTRY">
+                          <span className={`movement-badge ${movement.type === "out" ? "badge-out" : "badge-in"}`}>
+                            {movement.type === "out" ? "SALE" : "PURCHASE"}
+                          </span>
+                          <small>{movement.reference ? `${movement.reference} · ` : ""}{formatDate(movement.date)}</small>
+                        </td>
+                        <td data-label="BUYER / SUPPLIER">{movement.party || "Not provided"}</td>
+                        <td data-label="PRODUCTS">{productNames}</td>
+                        <td className={`align-right outstanding-due${dueAmount < 0 ? " outstanding-credit" : ""}`} data-label={dueAmount < 0 ? "BALANCE CREDIT" : "AMOUNT DUE"}>
+                          <button
+                            className="outstanding-due-button"
+                            type="button"
+                            onClick={() => onOpenDueMovement(movement)}
+                            aria-label={`Open ${movement.type === "out" ? "sale" : "purchase"} for ${movement.party || "party not provided"}; ${currency(Math.abs(dueAmount))} ${dueAmount < 0 ? "balance credit" : "due"}`}
+                            title="Open this record to review or update its payment"
+                          >
+                            {currency(dueAmount)}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}</tbody>
+                </table>
+              )}
+            </div>
+          </div>
+          )}
+        </div>
+      </OverviewPanel>
     </>
+  );
+}
+
+function OverviewPanel({
+  id,
+  title,
+  description,
+  expanded,
+  onToggle,
+  children,
+  className = "",
+  action,
+}: {
+  id: string;
+  title: string;
+  description: string;
+  expanded: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+  className?: string;
+  action?: React.ReactNode;
+}) {
+  const contentId = `overview-${id}-content`;
+  return (
+    <section className={`panel overview-panel ${className}`}>
+      <div className="panel-heading overview-panel-heading">
+        <div className="overview-panel-heading-copy">
+          <h2>
+            <button
+              className="overview-panel-toggle"
+              type="button"
+              aria-expanded={expanded}
+              aria-controls={contentId}
+              onClick={onToggle}
+            >
+              <span>{title}</span>
+              <ChevronDown className={expanded ? "overview-panel-chevron is-expanded" : "overview-panel-chevron"} size={18} />
+            </button>
+          </h2>
+          <p>{description}</p>
+        </div>
+        {action}
+      </div>
+      <div className="overview-panel-content" id={contentId} hidden={!expanded}>
+        {children}
+      </div>
+    </section>
   );
 }
 
@@ -1101,6 +1649,7 @@ function ProductsPage({
   search,
   onSearch,
   onAdd,
+  onEdit,
   onStockAvailability,
   onViewHistory,
 }: {
@@ -1108,6 +1657,7 @@ function ProductsPage({
   search: string;
   onSearch: (value: string) => void;
   onAdd: () => void;
+  onEdit: (product: Product) => void;
   onStockAvailability: () => void;
   onViewHistory: (product: Product) => void;
 }) {
@@ -1143,14 +1693,15 @@ function ProductsPage({
           <div className="table-scroll product-table-scroll">
             <table className="product-table">
               <thead><tr>
-                <th>PRODUCT</th><th>HSN / SAC</th><th>UNIT</th><th>AVAILABLE</th>
-                <th>RESTOCK AT</th><th>PURCHASE PRICE</th><th>SALE PRICE</th><th>HISTORY</th>
+                <th>SL. NO.</th><th>PRODUCT</th><th>HSN / SAC</th><th>UNIT</th><th>AVAILABLE</th>
+                <th>RESTOCK AT</th><th>PURCHASE PRICE</th><th>SALE PRICE</th><th>ACTIONS</th>
               </tr></thead>
               <tbody>
-                {products.map((product) => {
+                {products.map((product, index) => {
                   const isLow = product.stock <= product.minStock;
                   return (
                     <tr key={product.id}>
+                      <td className="product-serial-cell" data-label="SL. NO.">{index + 1}</td>
                       <td className="product-name-cell"><div className="table-product">
                         <div className="product-avatar">{product.name.slice(0, 1).toUpperCase()}</div>
                         <div className="table-product-copy">
@@ -1172,7 +1723,10 @@ function ProductsPage({
                       <td className="muted-cell product-reorder-cell" data-label="RESTOCK AT">{product.minStock} {product.unit}</td>
                       <td className="product-purchase-cell" data-label="PURCHASE PRICE">{currency(product.purchaseRate)}</td>
                       <td className="product-sale-cell" data-label="SALE PRICE">{currency(product.saleRate)}</td>
-                      <td className="product-history-cell" data-label="HISTORY">
+                      <td className="product-history-cell" data-label="ACTIONS">
+                        <button className="text-button" type="button" onClick={() => onEdit(product)}>
+                          <Pencil size={14} /> Edit
+                        </button>
                         <button className="text-button" type="button" onClick={() => onViewHistory(product)}>
                           <ClipboardList size={14} /> History
                         </button>
@@ -1190,6 +1744,21 @@ function ProductsPage({
 }
 
 function StockAvailabilityPage({ products }: { products: Product[] }) {
+  const [statusFilter, setStatusFilter] = useState<"all" | "available" | "low" | "out">("all");
+  const getStatus = (product: Product): "available" | "low" | "out" => (
+    product.stock <= 0 ? "out" : product.stock <= product.minStock ? "low" : "available"
+  );
+  const statusCounts = products.reduce(
+    (counts, product) => {
+      counts[getStatus(product)] += 1;
+      return counts;
+    },
+    { available: 0, low: 0, out: 0 },
+  );
+  const visibleProducts = statusFilter === "all"
+    ? products
+    : products.filter((product) => getStatus(product) === statusFilter);
+
   return (
     <>
       <div className="page-heading">
@@ -1201,7 +1770,23 @@ function StockAvailabilityPage({ products }: { products: Product[] }) {
       </div>
       <section className="panel table-panel">
         <div className="table-toolbar">
-          <div><h2>Available stock</h2><span className="table-count">{products.length} items</span></div>
+          <div>
+            <h2>Available stock</h2>
+            <span className="table-count">
+              {visibleProducts.length === products.length
+                ? `${products.length} items`
+                : `${visibleProducts.length} of ${products.length} items`}
+            </span>
+          </div>
+          <label className="availability-status-filter">
+            <span>Status</span>
+            <select aria-label="Filter stock by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}>
+              <option value="all">All statuses ({products.length})</option>
+              <option value="available">Available ({statusCounts.available})</option>
+              <option value="low">Low stock ({statusCounts.low})</option>
+              <option value="out">Out of stock ({statusCounts.out})</option>
+            </select>
+          </label>
         </div>
         {products.length === 0 ? (
           <EmptyState
@@ -1209,23 +1794,33 @@ function StockAvailabilityPage({ products }: { products: Product[] }) {
             title="No products to show"
             message="Add products to see their remaining quantities here."
           />
+        ) : visibleProducts.length === 0 ? (
+          <EmptyState
+            icon={<Boxes size={21} />}
+            title="No matching products"
+            message="There are no products with the selected stock status."
+          />
         ) : (
           <div className="table-scroll availability-table-scroll">
             <table className="availability-table">
-              <thead><tr><th>PRODUCT</th><th>HSN / SAC</th><th>UNIT</th><th>REMAINING</th><th>STATUS</th></tr></thead>
-              <tbody>{products.map((product) => (
-                <tr key={product.id}>
-                  <td className="product-name-cell" data-label="PRODUCT"><strong>{product.name}</strong></td>
-                  <td className="muted-cell" data-label="HSN / SAC">{product.hsn || "—"}</td>
-                  <td data-label="UNIT">{product.unit}</td>
-                  <td className="availability-quantity" data-label="REMAINING">{product.stock} {product.unit}</td>
-                  <td data-label="STATUS">
-                    <span className={`stock-pill${product.stock <= 0 ? " stock-empty" : product.stock <= product.minStock ? " stock-low" : ""}`}>
-                      {product.stock <= 0 ? "Out of stock" : product.stock <= product.minStock ? "Low stock" : "Available"}
-                    </span>
-                  </td>
-                </tr>
-              ))}</tbody>
+              <thead><tr><th>SL. NO.</th><th>PRODUCT</th><th>HSN / SAC</th><th>UNIT</th><th>REMAINING</th><th>STATUS</th></tr></thead>
+              <tbody>{visibleProducts.map((product, index) => {
+                const status = getStatus(product);
+                return (
+                  <tr key={product.id}>
+                    <td className="availability-serial-cell" data-label="SL. NO.">{index + 1}</td>
+                    <td className="product-name-cell" data-label="PRODUCT"><strong>{product.name}</strong></td>
+                    <td className="muted-cell" data-label="HSN / SAC">{product.hsn || "—"}</td>
+                    <td data-label="UNIT">{product.unit}</td>
+                    <td className="availability-quantity" data-label="REMAINING">{product.stock} {product.unit}</td>
+                    <td data-label="STATUS">
+                      <span className={`stock-pill${status === "out" ? " stock-empty" : status === "low" ? " stock-low" : ""}`}>
+                        {status === "out" ? "Out of stock" : status === "low" ? "Low stock" : "Available"}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}</tbody>
             </table>
           </div>
         )}
@@ -1236,6 +1831,7 @@ function StockAvailabilityPage({ products }: { products: Product[] }) {
 
 function HistoryPage({
   movements,
+  allMovements,
   products,
   search,
   onSearch,
@@ -1243,8 +1839,10 @@ function HistoryPage({
   onStockOut,
   onEdit,
   onPrintBill,
+  onRecordPayment,
 }: {
   movements: Movement[];
+  allMovements: Movement[];
   products: Product[];
   search: string;
   onSearch: (value: string) => void;
@@ -1252,36 +1850,330 @@ function HistoryPage({
   onStockOut: () => void;
   onEdit: (movement: Movement) => void;
   onPrintBill: (movement: Movement) => void;
+  onRecordPayment: (movement: Movement, amount: number, date: string, note: string) => Promise<void>;
 }) {
+  const [showPartyLedger, setShowPartyLedger] = useState(false);
   return (
     <>
       <div className="page-heading heading-with-action">
         <div>
           <span className="eyebrow">YOUR RECORD BOOK</span>
-          <h1>All stock records</h1>
-          <p>Check each item and date, and correct purchase, sale, or opening-stock mistakes.</p>
+          <h1>{showPartyLedger ? "Customer & supplier history" : "All stock records"}</h1>
+          <p>{showPartyLedger
+            ? "See sales, purchases, and payments for each customer or supplier."
+            : "Check each item and date, and correct purchase, sale, or opening-stock mistakes."}</p>
         </div>
         <div className="heading-buttons">
+          <button className="button button-outline" type="button" onClick={() => setShowPartyLedger((current) => !current)}>
+            <IndianRupee size={16} /> {showPartyLedger ? "All stock records" : "Customer / supplier history"}
+          </button>
           <button className="button button-outline" type="button" onClick={onStockIn}><ArrowDownLeft size={16} /> New purchase</button>
           <button className="button button-primary" type="button" onClick={onStockOut}><ArrowUpRight size={16} /> New sale</button>
         </div>
       </div>
       <section className="panel table-panel">
-        <div className="table-toolbar">
-          <div><h2>Stock movement ledger</h2><span className="table-count">{movements.length} entries</span></div>
-          <SearchBox value={search} onChange={onSearch} placeholder="Search date, bill, person, or product..." />
-        </div>
-        {movements.length === 0 ? (
-          <EmptyState
-            icon={<ClipboardList size={21} />}
-            title={search ? "No matching records" : "No stock records yet"}
-            message={search ? "Try a different bill number, supplier, customer, or product." : "Purchases, sales, and opening stock will appear here."}
+        {showPartyLedger ? (
+          <PartyLedgerPage
+            movements={allMovements}
+            products={products}
+            onEditMovement={onEdit}
+            onRecordPayment={onRecordPayment}
           />
         ) : (
-          <MovementTable movements={movements} products={products} onEdit={onEdit} onPrintBill={onPrintBill} />
+          <>
+            <div className="table-toolbar">
+              <div><h2>Stock movement ledger</h2><span className="table-count">{movements.length} entries</span></div>
+              <SearchBox value={search} onChange={onSearch} placeholder="Search date, bill, person, or product..." />
+            </div>
+            {movements.length === 0 ? (
+              <EmptyState
+                icon={<ClipboardList size={21} />}
+                title={search ? "No matching records" : "No stock records yet"}
+                message={search ? "Try a different bill number, supplier, customer, or product." : "Purchases, sales, and opening stock will appear here."}
+              />
+            ) : (
+              <MovementTable movements={movements} products={products} onEdit={onEdit} onPrintBill={onPrintBill} />
+            )}
+          </>
         )}
       </section>
     </>
+  );
+}
+
+function PartyLedgerPage({
+  movements,
+  products,
+  onEditMovement,
+  onRecordPayment,
+}: {
+  movements: Movement[];
+  products: Product[];
+  onEditMovement: (movement: Movement) => void;
+  onRecordPayment: (movement: Movement, amount: number, date: string, note: string) => Promise<void>;
+}) {
+  const [kind, setKind] = useState<PartyLedgerKind>("buyer");
+  const [selectedParty, setSelectedParty] = useState("");
+  const [paymentAmountDraft, setPaymentAmountDraft] = useState("");
+  const [paymentDate, setPaymentDate] = useState(todayLocal);
+  const [paymentNote, setPaymentNote] = useState("");
+  const [paymentError, setPaymentError] = useState("");
+  const [savingPayment, setSavingPayment] = useState(false);
+  const [recordingPayment, setRecordingPayment] = useState(false);
+  const parties = getPartyNames(movements, kind);
+  const party = parties.includes(selectedParty) ? selectedParty : parties[0] ?? "";
+  const partyMovements = useMemo(() => movements
+    .filter((movement) =>
+      movement.type === (kind === "buyer" ? "out" : "in")
+      && !isOpeningStockMovement(movement)
+      && movement.party.trim().toLocaleLowerCase() === party.trim().toLocaleLowerCase())
+    .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id)),
+  [movements, kind, party]);
+  const paymentMovement = partyMovements[partyMovements.length - 1];
+  const movementsById = useMemo(() => new Map(movements.map((movement) => [movement.id, movement])), [movements]);
+  const ledger = useMemo(
+    () => buildPartyLedger(movements, products, kind, party),
+    [movements, products, kind, party],
+  );
+  const currentDue = Math.max(0, ledger.balance);
+  const parsedPaymentAmount = Number(paymentAmountDraft);
+  const paymentDraftIsValid = /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(paymentAmountDraft.trim())
+    && parsedPaymentAmount > 0
+    && parsedPaymentAmount <= currentDue;
+  const dueAfterPayment = paymentDraftIsValid
+    ? Math.max(0, Math.round((ledger.balance - parsedPaymentAmount + Number.EPSILON) * 100) / 100)
+    : ledger.balance;
+
+  useEffect(() => {
+    setPaymentAmountDraft("");
+    setPaymentNote("");
+    setPaymentError("");
+    setRecordingPayment(false);
+  }, [kind, party, ledger.balance]);
+
+  function openPaymentForm() {
+    setPaymentAmountDraft("");
+    setPaymentDate(todayLocal);
+    setPaymentNote("");
+    setPaymentError("");
+    setRecordingPayment(true);
+  }
+
+  async function submitPartyPayment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const enteredAmount = paymentAmountDraft.trim();
+    if (!enteredAmount || !/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(enteredAmount) || Number(enteredAmount) <= 0) {
+      setPaymentError("Enter a payment amount greater than zero with up to two decimal places.");
+      return;
+    }
+    const amount = Math.round((Number(enteredAmount) + Number.EPSILON) * 100) / 100;
+    if (ledger.balance <= 0) {
+      setPaymentError("There is no amount due for this account.");
+      return;
+    }
+    if (amount > ledger.balance) {
+      setPaymentError(`Payment cannot exceed the current due of ${currency(ledger.balance)}.`);
+      return;
+    }
+    if (!paymentDate) {
+      setPaymentError("Choose the payment date.");
+      return;
+    }
+    if (!paymentMovement) {
+      setPaymentError("A sale or purchase is required before recording a payment.");
+      return;
+    }
+
+    setSavingPayment(true);
+    setPaymentError("");
+    try {
+      await onRecordPayment(paymentMovement, amount, paymentDate, paymentNote.trim());
+      setRecordingPayment(false);
+    } catch (error) {
+      setPaymentError(messageFromError(error));
+    } finally {
+      setSavingPayment(false);
+    }
+  }
+
+  return (
+    <div className="party-ledger-page">
+      <div className="party-ledger-controls">
+        <div className="party-ledger-kind">
+          <span>Show history for</span>
+          <div className="party-ledger-kind-tabs" role="group" aria-label="History type">
+            <button className={kind === "buyer" ? "selected" : ""} type="button" aria-pressed={kind === "buyer"} onClick={() => {
+              setKind("buyer");
+              setSelectedParty("");
+            }}>Customers</button>
+            <button className={kind === "supplier" ? "selected" : ""} type="button" aria-pressed={kind === "supplier"} onClick={() => {
+              setKind("supplier");
+              setSelectedParty("");
+            }}>Suppliers</button>
+          </div>
+          <small>{kind === "buyer"
+            ? "Sales add to the amount due. Payments received reduce it."
+            : "Purchases add to the amount owed. Payments made reduce it."}</small>
+        </div>
+        <label>
+          <span>Choose {kind === "buyer" ? "customer" : "supplier"}</span>
+          <select value={party} onChange={(event) => setSelectedParty(event.target.value)} disabled={parties.length === 0}>
+            {parties.length === 0
+              ? <option value="">No accounts yet</option>
+              : parties.map((name) => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </label>
+      </div>
+      {!party ? (
+        <EmptyState
+          icon={<IndianRupee size={21} />}
+          title={`No ${kind === "buyer" ? "customers" : "suppliers"} yet`}
+          message={`Add a ${kind === "buyer" ? "customer" : "supplier"} to a sale or purchase to see their history here.`}
+        />
+      ) : (
+        <>
+          <div className="party-ledger-summary">
+            <div><span>{kind === "buyer" ? "Total sales" : "Total purchases"}</span><strong>{currency(ledger.totalTransactions)}</strong></div>
+            <div><span>{kind === "buyer" ? "Payments received" : "Payments made"}</span><strong>{currency(ledger.totalPayments)}</strong></div>
+            <div>
+              <span>{kind === "buyer" ? "Amount customer still owes" : "Amount still owed to supplier"}</span>
+              <strong>{currency(ledger.balance)}</strong>
+              {ledger.totalBalanceAdjustments !== 0 && (
+                <small className="party-ledger-adjustment-note">
+                  {ledger.totalBalanceAdjustments < 0
+                    ? `Balance adjustments reduced the amount due by ${currency(Math.abs(ledger.totalBalanceAdjustments))}.`
+                    : `Balance adjustments increased the amount due by ${currency(ledger.totalBalanceAdjustments)}.`}
+                </small>
+              )}
+              {ledger.balance > 0 ? (
+                <button
+                  className="party-ledger-payment-action"
+                  type="button"
+                  aria-expanded={recordingPayment}
+                  aria-controls={recordingPayment ? "party-ledger-payment-form" : undefined}
+                  onClick={openPaymentForm}
+                >
+                  <IndianRupee size={13} /> Record payment
+                </button>
+              ) : (
+                <span className="party-ledger-paid-state">No amount due</span>
+              )}
+            </div>
+          </div>
+          {recordingPayment && (
+            <form
+              className="party-ledger-payment-form"
+              id="party-ledger-payment-form"
+              onSubmit={(event) => void submitPartyPayment(event)}
+            >
+              <label className="party-ledger-payment-amount">
+                <span>{kind === "buyer" ? "Amount received now" : "Amount paid now"}</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max={currentDue.toFixed(2)}
+                  step="0.01"
+                  inputMode="decimal"
+                  value={paymentAmountDraft}
+                  onChange={(event) => {
+                    setPaymentAmountDraft(event.target.value);
+                    setPaymentError("");
+                  }}
+                  autoFocus
+                  required
+                />
+              </label>
+              <label>
+                <span>Payment date</span>
+                <input type="date" value={paymentDate} onChange={(event) => setPaymentDate(event.target.value)} required />
+              </label>
+              <label>
+                <span>Note (optional)</span>
+                <input value={paymentNote} onChange={(event) => setPaymentNote(event.target.value)} placeholder="e.g. cash received" />
+              </label>
+              <div className="party-ledger-payment-preview" aria-live="polite">
+                <span>Due after payment</span>
+                <strong>{currency(dueAfterPayment)}</strong>
+                <small>{paymentDraftIsValid
+                  ? dueAfterPayment === 0 ? "This payment will fully clear the due." : "This amount will remain due."
+                  : `Maximum payment: ${currency(currentDue)}`}</small>
+              </div>
+              <div className="party-ledger-payment-actions">
+                <button className="button button-outline" type="button" onClick={() => setRecordingPayment(false)} disabled={savingPayment}>
+                  Cancel
+                </button>
+                <button className="button button-primary" type="submit" disabled={savingPayment}>
+                  {savingPayment ? "Saving..." : "Record payment"}
+                </button>
+              </div>
+              <p>Payment cannot be more than the current amount due. The remaining balance is calculated automatically.</p>
+              {paymentError && <div className="form-error" role="alert">{paymentError}</div>}
+            </form>
+          )}
+          {ledger.rows.length === 0 ? (
+            <EmptyState
+              icon={<ClipboardList size={21} />}
+              title="No account activity"
+              message="Sales, purchases, and dated payments will appear here."
+            />
+          ) : (
+            <>
+              <div className="party-ledger-activity-heading">
+                <div>
+                  <h2>Transaction history</h2>
+                  <p>Update a bill or payment to recalculate the amount still due.</p>
+                </div>
+                <span>{ledger.rows.length} {ledger.rows.length === 1 ? "entry" : "entries"}</span>
+              </div>
+              <div className="party-ledger-list">
+                {ledger.rows.map((row) => {
+                  const increasesDue = kind === "buyer" ? row.debit > 0 : row.credit > 0;
+                  const movement = movementsById.get(row.movementId);
+                  return (
+                    <article className="party-ledger-row" key={row.id}>
+                      <div className="party-ledger-row-heading">
+                        <div>
+                          <strong>{row.description}</strong>
+                          <div className="party-ledger-row-identifiers">
+                            <span>{kind === "buyer" ? "Buyer" : "Supplier"}: <strong>{party}</strong></span>
+                            <span className="party-ledger-reference">
+                              {kind === "buyer" ? "Invoice no." : "Supplier bill no."}: <strong>{row.reference || "Not entered"}</strong>
+                            </span>
+                          </div>
+                        </div>
+                        <time>{row.date ? formatDate(row.date) : "Date not recorded"}</time>
+                      </div>
+                      <div className="party-ledger-row-values">
+                        <div className={increasesDue ? "balance-change-increase" : "balance-change-reduction"}>
+                          <span>Change in balance</span>
+                          <strong>{increasesDue ? "+" : "-"}{currency(row.debit + row.credit)}</strong>
+                        </div>
+                        <div className="party-ledger-running-balance">
+                          <span>Amount still due after this entry</span>
+                          <strong>{currency(row.balance)}</strong>
+                        </div>
+                      </div>
+                      {movement && (
+                        <div className="party-ledger-row-actions">
+                          <button
+                            className="button button-outline"
+                            type="button"
+                            onClick={() => onEditMovement(movement)}
+                            aria-label={`Update amount due for ${row.reference || row.description}`}
+                          >
+                            <Pencil size={14} /> Update amount due
+                          </button>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </>
+      )}
+    </div>
   );
 }
 
@@ -1376,12 +2268,12 @@ function MovementTable({
     <div className="table-scroll movement-table-scroll">
       <table className={`movement-table${onEdit || onPrintBill ? " has-actions" : ""}`}>
         <thead><tr>
-          <th>ENTRY</th><th>BILL / REF</th><th>SUPPLIER / CUSTOMER / SOURCE</th><th>DATE</th>
+          <th>SL. NO.</th><th>ENTRY</th><th>BILL / REF</th><th>SUPPLIER / CUSTOMER / SOURCE</th><th>DATE</th>
           <th>ITEMS · QUANTITY</th><th className="align-right">AMOUNT</th>
           {(onEdit || onPrintBill) && <th className="record-actions-heading">ACTION</th>}
         </tr></thead>
         <tbody>
-          {movements.map((movement) => {
+          {movements.map((movement, index) => {
             const openingStock = isOpeningStockMovement(movement);
             const visibleLines = movement.lines.filter(
               (line) => !filterProductId || line.productId === filterProductId,
@@ -1391,6 +2283,7 @@ function MovementTable({
               : movement.total;
             return (
               <tr key={movement.id}>
+                <td className="movement-serial-cell" data-label="SL. NO.">{index + 1}</td>
                 <td className="movement-type-cell"><span className={`movement-badge ${movement.type === "in" ? "badge-in" : "badge-out"}`}>
                   {movement.type === "in" ? <ArrowDownLeft size={13} /> : <ArrowUpRight size={13} />}
                   {openingStock ? "OPENING STOCK" : movement.type === "in" ? "PURCHASE" : "SALE"}
@@ -1419,11 +2312,11 @@ function MovementTable({
                 <td className="align-right amount-cell movement-amount-cell">{currency(visibleTotal)}</td>
                 {(onEdit || onPrintBill) && (
                   <td className="record-actions">
-                    {!openingStock && onPrintBill && <button
+                    {!openingStock && movement.type === "out" && onPrintBill && <button
                       className="icon-button record-bill-button"
                       type="button"
-                      aria-label={`Print ${movement.type === "in" ? "purchase bill" : "sales invoice"} ${movement.reference || formatDate(movement.date)}`}
-                      title="Print bill or save as PDF"
+                      aria-label={`Print sales invoice ${movement.reference || formatDate(movement.date)}`}
+                      title="Print sales invoice or save as PDF"
                       onClick={() => onPrintBill(movement)}
                     >
                       <Printer size={14} />
@@ -1702,18 +2595,22 @@ function ModalFrame({
 }
 
 function ProductModal({
+  product,
   onClose,
   onSave,
 }: {
+  product?: Product;
   onClose: () => void;
   onSave: (product: LocalProductInput) => Promise<void>;
 }) {
-  const [name, setName] = useState("");
-  const [hsn, setHsn] = useState("");
-  const [unit, setUnit] = useState("pcs");
-  const [piecesPerBox, setPiecesPerBox] = useState("");
-  const [minStock, setMinStock] = useState("");
-  const [gstRate, setGstRate] = useState("");
+  const [name, setName] = useState(product?.name ?? "");
+  const [hsn, setHsn] = useState(product?.hsn ?? "");
+  const [unit, setUnit] = useState(product?.unit ?? "pcs");
+  const [piecesPerBox, setPiecesPerBox] = useState(product?.piecesPerBox == null ? "" : String(product.piecesPerBox));
+  const [minStock, setMinStock] = useState(product ? String(product.minStock) : "");
+  const [gstRate, setGstRate] = useState(product?.gstRate == null ? "" : String(product.gstRate));
+  const [purchaseRate, setPurchaseRate] = useState(product ? String(product.purchaseRate) : "");
+  const [saleRate, setSaleRate] = useState(product ? String(product.saleRate) : "");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -1726,6 +2623,10 @@ function ProductModal({
     if (!Number.isFinite(reorder) || reorder < 0) return setError("Reorder level must be zero or more.");
     const gst = gstRate.trim() ? Number(gstRate) : 0;
     if (!Number.isFinite(gst) || gst < 0 || gst > 100) return setError("GST rate must be between 0 and 100 percent.");
+    const purchase = purchaseRate.trim() ? Number(purchaseRate) : 0;
+    const sale = saleRate.trim() ? Number(saleRate) : 0;
+    if (!Number.isFinite(purchase) || purchase < 0) return setError("Purchase price must be zero or more.");
+    if (!Number.isFinite(sale) || sale < 0) return setError("Sale price must be zero or more.");
     if (boxCount !== null && (!Number.isInteger(boxCount) || boxCount <= 0)) {
       return setError("Pieces per box must be a whole number greater than zero.");
     }
@@ -1742,8 +2643,8 @@ function ProductModal({
         piecesPerBox: boxCount,
         gstRate: gst,
         minStock: reorder,
-        purchaseRate: 0,
-        saleRate: 0,
+        purchaseRate: purchase,
+        saleRate: sale,
       });
     } catch (saveError) {
       setError(messageFromError(saveError));
@@ -1753,7 +2654,11 @@ function ProductModal({
   }
 
   return (
-    <ModalFrame title="Add a product" subtitle="Set up an item before recording its stock." onClose={onClose}>
+    <ModalFrame
+      title={product ? "Edit product" : "Add a product"}
+      subtitle={product ? "Update catalogue details without changing stock or past records." : "Set up an item before recording its stock."}
+      onClose={onClose}
+    >
       <form className="modal-form" onSubmit={submit}>
         <FormField label="Product name" required>
           <input autoFocus value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Engine oil 20W-50" />
@@ -1785,6 +2690,22 @@ function ProductModal({
           }} />
           <small className="field-hint">This rate will be suggested on purchases and sales and can be changed on each bill.</small>
         </FormField>
+        <div className="form-grid">
+          <FormField label="Purchase price">
+            <input type="number" min="0" step="any" value={purchaseRate} placeholder="0" onChange={(event) => {
+              const value = normalizeNumericDraft(event.currentTarget.value);
+              if (value !== event.currentTarget.value) event.currentTarget.value = value;
+              setPurchaseRate(value);
+            }} />
+          </FormField>
+          <FormField label="Sale price">
+            <input type="number" min="0" step="any" value={saleRate} placeholder="0" onChange={(event) => {
+              const value = normalizeNumericDraft(event.currentTarget.value);
+              if (value !== event.currentTarget.value) event.currentTarget.value = value;
+              setSaleRate(value);
+            }} />
+          </FormField>
+        </div>
         <FormField label="Low-stock alert at">
           <div className="input-suffix">
             <input type="number" min="0" step="any" value={minStock} placeholder="0" onChange={(event) => {
@@ -1799,7 +2720,9 @@ function ProductModal({
         {error && <div className="form-error"><CircleAlert size={15} />{error}</div>}
         <div className="modal-footer">
           <button className="button button-outline" type="button" onClick={onClose}>Cancel</button>
-          <button className="button button-primary" type="submit" disabled={saving}><Plus size={16} /> Add product</button>
+          <button className="button button-primary" type="submit" disabled={saving}>
+            {product ? <Check size={16} /> : <Plus size={16} />} {product ? "Save changes" : "Add product"}
+          </button>
         </div>
       </form>
     </ModalFrame>
@@ -2022,32 +2945,58 @@ function MovementModal({
   const [reference, setReference] = useState(movement?.reference ?? "");
   const [party, setParty] = useState(movement?.party ?? "");
   const [partyState, setPartyState] = useState(movement?.partyState ?? "");
+  const [consignee, setConsignee] = useState(movement?.consignee ?? "");
+  const [paymentMode, setPaymentMode] = useState<LocalPaymentMode>(movement?.paymentMode ?? "");
+  const [otherPaymentMethod, setOtherPaymentMethod] = useState(movement?.otherPaymentMethod ?? "");
+  const [amountPaid, setAmountPaid] = useState(movement?.amountPaid ?? 0);
+  const [amountPaidDraft, setAmountPaidDraft] = useState(String(movement?.amountPaid ?? 0));
+  const [paymentDate, setPaymentDate] = useState(todayLocal);
+  const [invoiceDetails, setInvoiceDetails] = useState({
+    originalInvoiceNo: movement?.originalInvoiceNo ?? "",
+    originalInvoiceDate: movement?.originalInvoiceDate ?? "",
+    otherReferences: movement?.otherReferences ?? "",
+    buyerOrderNo: movement?.buyerOrderNo ?? "",
+    buyerOrderDate: movement?.buyerOrderDate ?? "",
+    dispatchDocNo: movement?.dispatchDocNo ?? "",
+    dispatchedThrough: movement?.dispatchedThrough ?? "",
+    destination: movement?.destination ?? "",
+    termsOfDelivery: movement?.termsOfDelivery ?? "",
+  });
   const [lines, setLines] = useState<MovementLine[]>(movement
     ? movement.lines.map((line) => {
       const product = products.find((item) => item.id === line.productId);
       return {
         ...line,
+        gstRate: inbound ? line.gstRate : 18,
         quantity: line.entryQuantity ?? line.quantity,
         rate: line.entryRate ?? line.rate,
         entryUnit: line.entryUnit ?? product?.unit,
       };
     })
-    : [{ productId: "", quantity: 1, rate: 0, discount: 0, gstRate: 0 }]);
+    : [{ productId: "", quantity: 1, rate: 0, discount: 0, gstRate: inbound ? 0 : 18 }]);
   const [lineNumberDrafts, setLineNumberDrafts] = useState(() => movement
     ? movement.lines.map((line) => ({
       quantity: String(line.entryQuantity ?? line.quantity),
       rate: String(line.entryRate ?? line.rate),
       discount: String(line.discount),
-      gstRate: String(line.gstRate ?? 0),
+      gstRate: inbound ? String(line.gstRate ?? 0) : "18",
     }))
-    : [{ quantity: "1", rate: "", discount: "0", gstRate: "0" }]);
+    : [{ quantity: "1", rate: "", discount: "0", gstRate: inbound ? "0" : "18" }]);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
   const totals = useMemo(
-    () => calculateMovementTotals(lines),
-    [lines],
+    () => calculateMovementTotals(lines, type),
+    [lines, type],
   );
+  const roundedTotal = Math.round(totals.total);
+  const recordedAccountBalanceChanges = (movement?.paymentHistory ?? [])
+    .reduce((sum, entry) => {
+      if (entry.entryType === "balance_adjustment") return sum + entry.amount;
+      if (entry.entryType === "account_payment") return sum - entry.amount;
+      return sum;
+    }, 0);
+  const dueAmount = Math.round((Math.max(0, roundedTotal - amountPaid) + recordedAccountBalanceChanges) * 100) / 100;
 
   function updateLine(index: number, patch: Partial<MovementLine>) {
     setLines((current) => current.map((line, lineIndex) =>
@@ -2055,7 +3004,24 @@ function MovementModal({
     ));
   }
 
+  function updateAmountPaid(event: ChangeEvent<HTMLInputElement>) {
+    const rawValue = event.currentTarget.value;
+    const value = normalizeNumericDraft(rawValue);
+    if (value !== rawValue) event.currentTarget.value = value;
+    setAmountPaidDraft(value);
+    const number = Number(value);
+    setAmountPaid(Number.isFinite(number) ? number : 0);
+  }
+
+  function updateInvoiceDetail(
+    field: keyof typeof invoiceDetails,
+    value: string,
+  ) {
+    setInvoiceDetails((current) => ({ ...current, [field]: value }));
+  }
+
   function updateLineNumber(index: number, field: "quantity" | "rate" | "discount" | "gstRate", event: ChangeEvent<HTMLInputElement>) {
+    if (field === "gstRate" && !inbound) return;
     const rawValue = event.currentTarget.value;
     const value = normalizeNumericDraft(rawValue);
     if (value !== rawValue) event.currentTarget.value = value;
@@ -2069,7 +3035,7 @@ function MovementModal({
   function selectProduct(index: number, productId: string) {
     const product = products.find((item) => item.id === productId);
     const rate = product ? (inbound ? product.purchaseRate : product.saleRate) : 0;
-    const gstRate = product?.gstRate ?? 0;
+    const gstRate = inbound ? product?.gstRate ?? 0 : 18;
     updateLine(index, {
       productId,
       rate,
@@ -2109,6 +3075,18 @@ function MovementModal({
       Object.values(draft).some((value) => value !== "" && !/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)),
     )) {
       return setError("Enter valid numbers for quantity, price, discount, and GST.");
+    }
+    if (amountPaidDraft !== "" && !/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(amountPaidDraft)) {
+      return setError("Enter a valid amount paid.");
+    }
+    if (!openingStock && amountPaid > roundedTotal + 1e-8 && amountPaid > (movement?.amountPaid ?? 0) + 1e-8) {
+      return setError("Amount paid cannot exceed the rounded invoice total.");
+    }
+    if (!openingStock && amountPaid > (movement?.amountPaid ?? 0) && !paymentMode) {
+      return setError("Choose UPI, Cash, or Other when recording a payment.");
+    }
+    if (!openingStock && paymentMode === "other" && !otherPaymentMethod.trim()) {
+      return setError("Enter the other payment method.");
     }
     if (lines.some((line) => !Number.isFinite(line.quantity) || line.quantity <= 0)) {
       return setError("Every quantity must be greater than zero.");
@@ -2163,6 +3141,7 @@ function MovementModal({
         const factor = entryFactor(product, unit);
         return {
           ...line,
+          gstRate: inbound ? line.gstRate : 18,
           quantity: line.quantity * factor,
           rate: line.rate / factor,
           entryQuantity: line.quantity,
@@ -2175,6 +3154,12 @@ function MovementModal({
         reference: reference.trim(),
         party: party.trim(),
         partyState: partyState.trim(),
+        consignee: consignee.trim(),
+        paymentMode,
+        otherPaymentMethod: otherPaymentMethod.trim(),
+        amountPaid,
+        paymentDate,
+        ...(inbound ? {} : invoiceDetails),
         lines: storedLines,
       }, movement);
     } catch (saveError) {
@@ -2187,31 +3172,103 @@ function MovementModal({
   return (
     <ModalFrame
       title={movement ? `Edit ${openingStock ? "opening stock" : inbound ? "purchase" : "sale"}` : inbound ? "Record a purchase" : "Record a sale"}
-      subtitle={movement ? "Correct the date, products, or quantities in this stock record." : inbound ? "Enter the supplier, bill, products, and purchase amount." : "Enter the customer, bill, products, and sale amount."}
+      subtitle={movement ? "Update the bill total or paid/received amount. The amount still due recalculates automatically." : inbound ? "Enter the supplier, bill, products, and purchase amount." : "Enter the customer, bill, products, and sale amount."}
       onClose={onClose}
       wide
     >
       <form className="modal-form movement-form" onSubmit={submit}>
-        <div className="form-grid movement-parties-grid">
-          <FormField label={openingStock ? "Opening note" : inbound ? "Supplier" : "Customer"}>
-            <input autoFocus value={party} onChange={(event) => setParty(event.target.value)} placeholder={openingStock ? "Opening balance" : inbound ? "Supplier name" : "Customer name"} />
+        <div className={`form-grid movement-parties-grid${!inbound && !openingStock ? " movement-parties-grid-sale" : ""}`}>
+          <FormField label={openingStock ? "Opening note" : inbound ? "Supplier" : "Buyer (Bill to)"}>
+            <input autoFocus value={party} onChange={(event) => setParty(event.target.value)} placeholder={openingStock ? "Opening balance" : inbound ? "Supplier name" : "Buyer name"} />
           </FormField>
+          {!inbound && !openingStock && <FormField label="Consignee (Ship to)">
+            <input value={consignee} onChange={(event) => setConsignee(event.target.value)} placeholder="Consignee name" />
+          </FormField>}
           {!openingStock && <FormField label="Party state">
             <input value={partyState} onChange={(event) => setPartyState(event.target.value)} placeholder="e.g. Maharashtra" />
           </FormField>}
-          <FormField label={openingStock ? "Reference" : "Bill / invoice number"}>
-            <input value={reference} onChange={(event) => setReference(event.target.value)} placeholder={openingStock ? "Opening stock" : inbound ? "e.g. BR/26-27/09" : "e.g. INV-001"} />
+          <FormField label={openingStock ? "Reference" : inbound ? "Supplier bill / reference" : "Bill / invoice number"}>
+            <input value={reference} onChange={(event) => setReference(event.target.value)} placeholder={openingStock ? "Opening stock" : inbound ? "e.g. supplier invoice number" : "e.g. INV-001"} />
           </FormField>
           <FormField label="Date" required>
             <input type="date" value={date} onChange={(event) => setDate(event.target.value)} />
           </FormField>
         </div>
 
+        {!openingStock && (
+          <div className="payment-entry-fields">
+            <FormField label="Mode/Terms of Payment">
+              <select value={paymentMode} onChange={(event) => setPaymentMode(event.target.value as LocalPaymentMode)}>
+                <option value="">Select payment mode</option>
+                <option value="upi">UPI</option>
+                <option value="cash">Cash</option>
+                <option value="other">Other</option>
+              </select>
+            </FormField>
+            {paymentMode === "other" && <FormField label="Other payment method" required>
+              <input required value={otherPaymentMethod} onChange={(event) => setOtherPaymentMethod(event.target.value)} placeholder="Enter payment method" />
+            </FormField>}
+            <FormField label={movement
+              ? inbound ? "Total paid so far" : "Total received so far"
+              : inbound ? "Amount paid" : "Amount received"}>
+              <input aria-label={movement
+                ? inbound ? "Total paid so far" : "Total received so far"
+                : inbound ? "Amount paid" : "Amount received"} inputMode="decimal" value={amountPaidDraft} onChange={updateAmountPaid} placeholder="0.00" />
+            </FormField>
+            <FormField label="Payment date">
+              <input aria-label="Payment date" type="date" value={paymentDate} onChange={(event) => setPaymentDate(event.target.value)} />
+            </FormField>
+            <div className="payment-due-summary">
+              <span>{inbound ? "Due to supplier" : "Due from buyer"}</span>
+              <strong>{currency(dueAmount)}</strong>
+            </div>
+            {movement && <small className="payment-history-note">Changes to the paid total are recorded as dated payment entries.</small>}
+          </div>
+        )}
+
+        {!inbound && !openingStock && (
+          <section className="invoice-extra-section">
+            <div className="invoice-extra-heading">
+              <strong>Additional invoice details</strong>
+              <span>Optional fields printed on the sales invoice.</span>
+            </div>
+            <div className="form-grid invoice-extra-fields">
+              <FormField label="Original Invoice No.">
+                <input value={invoiceDetails.originalInvoiceNo} onChange={(event) => updateInvoiceDetail("originalInvoiceNo", event.target.value)} />
+              </FormField>
+              <FormField label="Original Invoice Date">
+                <input type="date" value={invoiceDetails.originalInvoiceDate} onChange={(event) => updateInvoiceDetail("originalInvoiceDate", event.target.value)} />
+              </FormField>
+              <FormField label="Other References">
+                <input value={invoiceDetails.otherReferences} onChange={(event) => updateInvoiceDetail("otherReferences", event.target.value)} />
+              </FormField>
+              <FormField label="Buyer's Order No.">
+                <input value={invoiceDetails.buyerOrderNo} onChange={(event) => updateInvoiceDetail("buyerOrderNo", event.target.value)} />
+              </FormField>
+              <FormField label="Dated">
+                <input type="date" value={invoiceDetails.buyerOrderDate} onChange={(event) => updateInvoiceDetail("buyerOrderDate", event.target.value)} />
+              </FormField>
+              <FormField label="Dispatch Doc No.">
+                <input value={invoiceDetails.dispatchDocNo} onChange={(event) => updateInvoiceDetail("dispatchDocNo", event.target.value)} />
+              </FormField>
+              <FormField label="Dispatched through">
+                <input value={invoiceDetails.dispatchedThrough} onChange={(event) => updateInvoiceDetail("dispatchedThrough", event.target.value)} />
+              </FormField>
+              <FormField label="Destination">
+                <input value={invoiceDetails.destination} onChange={(event) => updateInvoiceDetail("destination", event.target.value)} />
+              </FormField>
+              <FormField label="Terms of Delivery">
+                <input value={invoiceDetails.termsOfDelivery} onChange={(event) => updateInvoiceDetail("termsOfDelivery", event.target.value)} />
+              </FormField>
+            </div>
+          </section>
+        )}
+
         <div className="line-items-heading">
           <div><strong>Products on this {openingStock ? "opening stock record" : inbound ? "purchase" : "sale"}</strong><span>Choose pieces or boxes; stock is always tracked in pieces.</span></div>
           <button className="text-button" type="button" onClick={() => {
-            setLines((current) => [...current, { productId: "", quantity: 1, rate: 0, discount: 0, gstRate: 0 }]);
-            setLineNumberDrafts((current) => [...current, { quantity: "1", rate: "", discount: "0", gstRate: "0" }]);
+            setLines((current) => [...current, { productId: "", quantity: 1, rate: 0, discount: 0, gstRate: inbound ? 0 : 18 }]);
+            setLineNumberDrafts((current) => [...current, { quantity: "1", rate: "", discount: "0", gstRate: inbound ? "0" : "18" }]);
           }}>
             <Plus size={15} /> Add line
           </button>
@@ -2219,12 +3276,13 @@ function MovementModal({
 
         <div className="line-items-table">
           <div className="line-items-labels">
-            <span>PRODUCT</span><span>QUANTITY</span><span>UNIT</span><span>PRICE / UNIT (₹)</span><span>DISCOUNT %</span><span>GST %</span><span>LINE TOTAL</span><span />
+            <span>SL. NO.</span><span>PRODUCT</span><span>QUANTITY</span><span>UNIT</span><span>PRICE / UNIT (₹)</span><span>DISCOUNT %</span><span>GST %</span><span>LINE TOTAL</span><span />
           </div>
           {lines.map((line, index) => {
             const selectedProduct = products.find((product) => product.id === line.productId);
             return (
               <div className="line-item-row" key={index}>
+                <span className="line-serial-number">{index + 1}</span>
                 <select className="line-product-select" required aria-label="Product" value={line.productId} onChange={(event) => selectProduct(index, event.target.value)}>
                   <option value="">Select product</option>
                   {products.map((product) => (
@@ -2257,7 +3315,7 @@ function MovementModal({
                   <input aria-label="Discount percentage" type="text" inputMode="decimal" value={lineNumberDrafts[index].discount} onChange={(event) => updateLineNumber(index, "discount", event)} />
                 </label>
                 <label className="line-field"><span>GST %</span>
-                  <input aria-label="GST percentage" type="text" inputMode="decimal" value={lineNumberDrafts[index].gstRate} onChange={(event) => updateLineNumber(index, "gstRate", event)} />
+                  <input aria-label="GST percentage" type="text" inputMode="decimal" value={inbound ? lineNumberDrafts[index].gstRate : "18"} disabled={!inbound} onChange={(event) => updateLineNumber(index, "gstRate", event)} />
                 </label>
                 <strong className="line-amount">{currency(amountForLine(line))}</strong>
                 <button className="remove-line" type="button" aria-label="Remove line" disabled={lines.length === 1} onClick={() => {
@@ -2314,17 +3372,20 @@ function BillModal({
   onEditSettings: () => void;
 }) {
   const inbound = movement.type === "in";
-  const taxTotals = movement.lines.reduce((totals, line) => {
-    const split = splitGst(gstAmountForLine(line), settings.state, movement.partyState ?? "");
-    return {
-      cgst: totals.cgst + split.cgst,
-      sgst: totals.sgst + split.sgst,
-      igst: totals.igst + split.igst,
-      combined: totals.combined + split.combined,
-    };
-  }, { cgst: 0, sgst: 0, igst: 0, combined: 0 });
-  const totals = calculateMovementTotals(movement.lines);
+  const totals = calculateMovementTotals(movement.lines, movement.type);
+  const amountWithGst = roundCurrency(totals.total);
+  const roundedTotal = Math.round(amountWithGst);
+  const roundOff = roundCurrency(roundedTotal - amountWithGst);
   const stateDetailsMissing = !settings.state.trim() || !movement.partyState?.trim();
+  const referenceDetails = [
+    { label: "Original Invoice No. & Date", value: [movement.originalInvoiceNo, movement.originalInvoiceDate ? formatInvoiceDate(movement.originalInvoiceDate) : ""].filter(Boolean).join(" · ") },
+    { label: "Other References", value: movement.otherReferences },
+    { label: "Buyer's Order No.", value: movement.buyerOrderNo },
+    { label: "Buyer's Order Date", value: movement.buyerOrderDate ? formatInvoiceDate(movement.buyerOrderDate) : "" },
+    { label: "Dispatch Doc No.", value: movement.dispatchDocNo },
+    { label: "Dispatched through", value: movement.dispatchedThrough },
+    { label: "Destination", value: movement.destination },
+  ].filter((detail) => detail.value);
 
   return (
     <ModalFrame
@@ -2344,62 +3405,112 @@ function BillModal({
           </button>
         </div>
         <article className="bill-print-area">
-          <header className="bill-header">
-            <div>
-              <span className="eyebrow">{inbound ? "PURCHASE BILL" : "TAX INVOICE"}</span>
-              <h1>{inbound ? "Purchase Bill" : "Sales Invoice"}</h1>
-              <strong>{settings.name || "Seller details not configured"}</strong>
-              {settings.address && <p>{settings.address}</p>}
-              {settings.gstin && <p>GSTIN: {settings.gstin}</p>}
-              {settings.state && <p>State: {settings.state}</p>}
-            </div>
-            <div className="bill-metadata">
-              <span><strong>Bill no.</strong>{movement.reference || movement.id.slice(0, 8).toUpperCase()}</span>
-              <span><strong>Date</strong>{formatDate(movement.date)}</span>
-            </div>
-          </header>
-          <section className="bill-party">
-            <div><strong>{inbound ? "Supplier" : "Bill to"}</strong><span>{movement.party || "Not provided"}</span></div>
-            <div><strong>Party state</strong><span>{movement.partyState || "Not provided"}</span></div>
+          <div className="bill-invoice-banner">
+            <strong>{inbound ? "PURCHASE BILL" : "TAX INVOICE"}</strong>
+          </div>
+          <section className="bill-seller">
+            <strong>{settings.name || "Seller details not configured"}</strong>
+            {settings.address && <p>{settings.address}</p>}
+            {settings.gstin && <p>GSTIN: {settings.gstin}</p>}
+            {settings.state && (
+              <p>State: {settings.state}{settings.stateCode ? `, Code: ${settings.stateCode}` : ""}</p>
+            )}
           </section>
+          <div className="bill-parties-layout">
+            <section className="bill-party-card">
+              <strong>{inbound ? "Supplier:" : "Bill To:"}</strong>
+              <span>{movement.party || "Not provided"}</span>
+              {movement.partyState && <small>State: {movement.partyState}</small>}
+              {!inbound && <small>Place of supply: {movement.partyState || "Not provided"}</small>}
+            </section>
+            <div className="bill-ship-column">
+              <div className="bill-invoice-meta">
+                <div>
+                  <strong>{inbound ? "Bill No." : "Invoice No."}</strong>
+                  <span>{movement.reference || movement.id.slice(0, 8).toUpperCase()}</span>
+                </div>
+                <div>
+                  <strong>Date</strong>
+                  <span>{formatInvoiceDate(movement.date)}</span>
+                </div>
+              </div>
+              <section className="bill-party-card bill-ship-to-card">
+                <strong>Ship To:</strong>
+                <span>{movement.consignee || movement.party || "Not provided"}</span>
+                {movement.partyState && <small>State: {movement.partyState}</small>}
+              </section>
+            </div>
+          </div>
+          {referenceDetails.length > 0 && (
+            <section className="bill-reference-details" aria-label="Additional invoice details">
+              {referenceDetails.map((detail) => (
+                <div key={detail.label}><strong>{detail.label}</strong><span>{detail.value}</span></div>
+              ))}
+            </section>
+          )}
           <div className="bill-table-wrap">
             <table className="bill-table">
               <thead><tr>
-                <th>#</th><th>Item / HSN</th><th>Qty</th><th>Rate</th><th>Disc.</th>
-                <th>Taxable</th><th>GST</th><th>Tax</th><th>Total</th>
+                <th>Sl<br />No.</th><th>Description of Goods</th><th>HSN/SAC</th>
+                <th>Quantity</th><th>Rate</th><th>Amount</th>
               </tr></thead>
               <tbody>{movement.lines.map((line, index) => {
                 const product = products.find((item) => item.id === line.productId);
                 return (
                   <tr key={`${line.productId}-${index}`}>
-                    <td data-label="#">{index + 1}</td>
-                    <td data-label="Item / HSN"><strong>{product?.name ?? "Deleted product"}</strong><small>HSN/SAC: {product?.hsn || "—"}</small></td>
+                    <td data-label="Sl. No.">{index + 1}</td>
+                    <td data-label="Description of Goods">
+                      <strong>{product?.name ?? "Deleted product"}</strong>
+                      {line.discount > 0 && <small>Discount: {line.discount}%</small>}
+                    </td>
+                    <td data-label="HSN/SAC">{product?.hsn || "—"}</td>
                     <td data-label="Quantity">{movementLineQuantity(line, product)}</td>
                     <td data-label="Rate">{currency(line.entryRate ?? line.rate)}</td>
-                    <td data-label="Discount">{line.discount}%</td>
-                    <td data-label="Taxable">{currency(taxableAmountForLine(line))}</td>
-                    <td data-label="GST">{line.gstRate ?? 0}%</td>
-                    <td data-label="Tax">{currency(gstAmountForLine(line))}</td>
-                    <td data-label="Total">{currency(amountForLine(line))}</td>
+                    <td data-label="Amount">{currency(taxableAmountForLine(line))}</td>
                   </tr>
                 );
               })}</tbody>
+              <tfoot>
+                <tr><td colSpan={5}>Total</td><td>{currency(totals.subtotal)}</td></tr>
+              </tfoot>
             </table>
           </div>
-          {stateDetailsMissing && totals.gst > 0 && (
+          {inbound && stateDetailsMissing && totals.gst > 0 && (
             <p className="bill-tax-note">Seller or party state is missing. GST is shown as a combined amount and is not split into CGST/SGST or IGST.</p>
           )}
-          <section className="bill-totals">
-            <div><span>Taxable value</span><strong>{currency(totals.subtotal)}</strong></div>
-            {taxTotals.cgst > 0 && <div><span>CGST</span><strong>{currency(taxTotals.cgst)}</strong></div>}
-            {taxTotals.sgst > 0 && <div><span>SGST</span><strong>{currency(taxTotals.sgst)}</strong></div>}
-            {taxTotals.igst > 0 && <div><span>IGST</span><strong>{currency(taxTotals.igst)}</strong></div>}
-            {taxTotals.combined > 0 && <div><span>GST</span><strong>{currency(taxTotals.combined)}</strong></div>}
-            <div className="bill-grand-total"><span>Grand total</span><strong>{currency(totals.total)}</strong></div>
-          </section>
-          <footer className="bill-footer">
-            <span>Generated from Stockwise inventory records.</span>
-            <span>{settings.name ? `For ${settings.name}` : "Seller signature"}</span>
+          <div className="bill-bottom-layout">
+            <section className="bill-bank-details">
+              <strong>Bank Details</strong>
+              <div><b>Bank Name:</b> Indian Overseas Bank</div>
+              <div><b>Name:</b> Shree Khatu Shyam Enterprises</div>
+              <div><b>Account No.:</b> 2761020000000311</div>
+              <div><b>IFSC Code:</b> IOBA0002761</div>
+              <div><b>Branch Name:</b> Fatuha</div>
+            </section>
+            <section className="bill-totals">
+              <div><span>Gross amount</span><strong>{currency(totals.gross)}</strong></div>
+              <div><span>Discount</span><strong>{currency(totals.discount)}</strong></div>
+              <div><span>Taxable value</span><strong>{currency(totals.subtotal)}</strong></div>
+              {inbound ? (
+                <div><span>GST Total</span><strong>{currency(totals.gst)}</strong></div>
+              ) : (
+                <>
+                  <div><span>CGST - 9%</span><strong>{currency(totals.cgst)}</strong></div>
+                  <div><span>SGST - 9%</span><strong>{currency(totals.sgst)}</strong></div>
+                </>
+              )}
+              <div className="bill-amount-with-gst"><span>Amount with GST</span><strong>{currency(amountWithGst)}</strong></div>
+              <div className="bill-round-off"><span>Round off</span><strong>{roundOff > 0 ? "+" : ""}{currency(roundOff)}</strong></div>
+              <div className="bill-grand-total"><span>Total Amount</span><strong>{currency(roundedTotal)}</strong></div>
+            </section>
+          </div>
+          <div className="bill-total-in-words">
+            <span>Total Amount (₹ - In Words):</span>
+            <strong>{amountInWords(roundedTotal)}</strong>
+          </div>
+          <footer className="bill-signature">
+            <span>For: {settings.name || "Business Name"}</span>
+            <span>Authorised Signatory</span>
           </footer>
         </article>
         <div className="modal-footer bill-actions">
@@ -2446,9 +3557,18 @@ function BillSettingsModal({
             <input value={form.gstin} onChange={(event) => setForm((current) => ({ ...current, gstin: event.target.value }))} placeholder="15-character GSTIN" />
           </FormField>
           <FormField label="Seller state">
-            <input value={form.state} onChange={(event) => setForm((current) => ({ ...current, state: event.target.value }))} placeholder="e.g. Maharashtra" />
+            <input value={form.state} onChange={(event) => setForm((current) => ({ ...current, state: event.target.value }))} placeholder="e.g. Bihar" />
           </FormField>
         </div>
+        <FormField label="Seller state code">
+          <input
+            inputMode="numeric"
+            maxLength={2}
+            value={form.stateCode}
+            onChange={(event) => setForm((current) => ({ ...current, stateCode: event.target.value.replace(/\D/g, "") }))}
+            placeholder="e.g. 10"
+          />
+        </FormField>
         {error && <div className="form-error"><CircleAlert size={15} />{error}</div>}
         <div className="modal-footer">
           <button className="button button-outline" type="button" onClick={onClose}>Cancel</button>

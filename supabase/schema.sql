@@ -41,6 +41,22 @@ create table if not exists public.stock_movements (
   reference text not null default '',
   party text not null default '',
   party_state text not null default '',
+  consignee text not null default '',
+  payment_mode text not null default '' check (payment_mode in ('', 'upi', 'cash', 'other')),
+  other_payment_method text not null default '',
+  amount_paid numeric not null default 0 check (amount_paid >= 0),
+  payment_history jsonb not null default '[]'::jsonb,
+  credit_note_no text not null default '',
+  e_way_bill_no text not null default '',
+  original_invoice_no text not null default '',
+  original_invoice_date text not null default '',
+  other_references text not null default '',
+  buyer_order_no text not null default '',
+  buyer_order_date text not null default '',
+  dispatch_doc_no text not null default '',
+  dispatched_through text not null default '',
+  destination text not null default '',
+  terms_of_delivery text not null default '',
   total numeric not null check (total >= 0),
   created_at timestamptz not null default now(),
   unique (organization_id, id)
@@ -72,6 +88,34 @@ alter table public.products
   check (gst_rate >= 0 and gst_rate <= 100);
 alter table public.stock_movements
   add column if not exists party_state text not null default '';
+alter table public.stock_movements
+  add column if not exists consignee text not null default '';
+alter table public.stock_movements
+  add column if not exists payment_mode text not null default '';
+alter table public.stock_movements
+  add column if not exists other_payment_method text not null default '';
+alter table public.stock_movements
+  add column if not exists amount_paid numeric;
+alter table public.stock_movements
+  add column if not exists payment_history jsonb not null default '[]'::jsonb;
+update public.stock_movements
+set amount_paid = round(total)
+where amount_paid is null;
+alter table public.stock_movements
+  alter column amount_paid set default 0,
+  alter column amount_paid set not null;
+alter table public.stock_movements
+  add column if not exists credit_note_no text not null default '',
+  add column if not exists e_way_bill_no text not null default '',
+  add column if not exists original_invoice_no text not null default '',
+  add column if not exists original_invoice_date text not null default '',
+  add column if not exists other_references text not null default '',
+  add column if not exists buyer_order_no text not null default '',
+  add column if not exists buyer_order_date text not null default '',
+  add column if not exists dispatch_doc_no text not null default '',
+  add column if not exists dispatched_through text not null default '',
+  add column if not exists destination text not null default '',
+  add column if not exists terms_of_delivery text not null default '';
 alter table public.stock_movement_lines
   add column if not exists entry_quantity numeric
   check (entry_quantity is null or entry_quantity > 0);
@@ -134,8 +178,6 @@ create policy "members can create products"
   with check (
     public.is_organization_member(organization_id)
     and stock = 0
-    and purchase_rate = 0
-    and sale_rate = 0
   );
 
 drop policy if exists "members can update product details" on public.products;
@@ -160,14 +202,17 @@ revoke all on public.products from anon, authenticated;
 revoke all on public.stock_movements from anon, authenticated;
 revoke all on public.stock_movement_lines from anon, authenticated;
 
+grant usage on schema public to authenticated;
 grant select on public.organizations, public.organization_members to authenticated;
 grant select on public.products, public.stock_movements, public.stock_movement_lines to authenticated;
-grant insert (id, organization_id, name, hsn, unit, pieces_per_box, gst_rate, min_stock)
+grant insert (id, organization_id, name, hsn, unit, pieces_per_box, gst_rate, min_stock, purchase_rate, sale_rate)
   on public.products to authenticated;
-grant update (name, hsn, unit, min_stock)
+grant update (name, hsn, unit, pieces_per_box, gst_rate, min_stock, purchase_rate, sale_rate)
   on public.products to authenticated;
 
 drop function if exists public.record_stock_movement(uuid, uuid, text, date, text, text, jsonb, boolean);
+drop function if exists public.record_stock_movement(uuid, uuid, text, date, text, text, text, jsonb, boolean);
+drop function if exists public.record_stock_movement(uuid, uuid, text, date, text, text, text, jsonb, boolean, text);
 
 create or replace function public.record_stock_movement(
   p_organization_id uuid,
@@ -178,7 +223,9 @@ create or replace function public.record_stock_movement(
   p_party text,
   p_party_state text,
   p_lines jsonb,
-  p_replace_existing boolean default false
+  p_replace_existing boolean default false,
+  p_consignee text default '',
+  p_invoice_details jsonb default '{}'::jsonb
 )
 returns uuid
 language plpgsql
@@ -187,12 +234,18 @@ set search_path = public
 as $$
 declare
   v_total numeric;
+  v_taxable_total numeric;
+  v_tax_component numeric;
   v_item record;
   v_available numeric;
   v_gst_rate numeric;
   v_product_name text;
   v_product_unit text;
   v_existing_type text;
+  v_existing_amount_paid numeric;
+  v_payment_mode text;
+  v_other_payment_method text;
+  v_amount_paid numeric;
 begin
   if not public.is_organization_member(p_organization_id) then
     raise exception 'You are not a member of this organization.';
@@ -206,7 +259,7 @@ begin
     raise exception 'A movement must contain at least one product line.';
   end if;
 
-  select type into v_existing_type
+  select type, amount_paid into v_existing_type, v_existing_amount_paid
   from public.stock_movements
   where id = p_id and organization_id = p_organization_id
   for update;
@@ -290,14 +343,44 @@ begin
     end loop;
   end if;
 
-  select round(sum(
-    line.quantity * line.rate * (1 - coalesce(line.discount, 0) / 100)
-      * (1 + coalesce(line.gst_rate, 0) / 100)
-  ), 2)
-  into v_total
-  from jsonb_to_recordset(p_lines) as line(
-    product_id uuid, quantity numeric, rate numeric, discount numeric, gst_rate numeric
-  );
+  if p_type = 'out' then
+    select round(sum(
+      line.quantity * line.rate * (1 - coalesce(line.discount, 0) / 100)
+    ), 2)
+    into v_taxable_total
+    from jsonb_to_recordset(p_lines) as line(
+      product_id uuid, quantity numeric, rate numeric, discount numeric
+    );
+    v_tax_component := round(v_taxable_total * 0.09, 2);
+    v_total := round(v_taxable_total + v_tax_component * 2, 2);
+  else
+    select round(sum(
+      line.quantity * line.rate * (1 - coalesce(line.discount, 0) / 100)
+        * (1 + coalesce(line.gst_rate, 0) / 100)
+    ), 2)
+    into v_total
+    from jsonb_to_recordset(p_lines) as line(
+      product_id uuid, quantity numeric, rate numeric, discount numeric, gst_rate numeric
+    );
+  end if;
+
+  if p_invoice_details is null or jsonb_typeof(p_invoice_details) <> 'object' then
+    raise exception 'Invoice payment details are invalid.';
+  end if;
+  v_payment_mode := lower(btrim(coalesce(p_invoice_details ->> 'payment_mode', '')));
+  v_other_payment_method := btrim(coalesce(p_invoice_details ->> 'other_payment_method', ''));
+  v_amount_paid := coalesce(nullif(p_invoice_details ->> 'amount_paid', '')::numeric, 0);
+  if v_payment_mode not in ('', 'upi', 'cash', 'other') then
+    raise exception 'Choose UPI, Cash, or Other as the payment mode.';
+  end if;
+  if v_amount_paid < 0
+     or (v_amount_paid > round(v_total)
+       and (v_existing_type is null or v_amount_paid > coalesce(v_existing_amount_paid, 0))) then
+    raise exception 'Amount paid cannot exceed the rounded invoice total.';
+  end if;
+  if v_payment_mode = 'other' and v_other_payment_method = '' then
+    raise exception 'Enter the other payment method.';
+  end if;
 
   for v_item in
     select p.id as product_id, p.stock + changes.quantity as next_stock,
@@ -332,16 +415,47 @@ begin
   if v_existing_type is not null then
     update public.stock_movements
     set type = p_type, movement_date = p_date, reference = coalesce(p_reference, ''),
-        party = coalesce(p_party, ''), party_state = coalesce(p_party_state, ''), total = v_total
+        party = coalesce(p_party, ''), party_state = coalesce(p_party_state, ''),
+        consignee = coalesce(p_consignee, ''),
+        payment_mode = v_payment_mode, other_payment_method = v_other_payment_method,
+        amount_paid = v_amount_paid,
+        credit_note_no = coalesce(p_invoice_details ->> 'credit_note_no', ''),
+        e_way_bill_no = coalesce(p_invoice_details ->> 'e_way_bill_no', ''),
+        original_invoice_no = coalesce(p_invoice_details ->> 'original_invoice_no', ''),
+        original_invoice_date = coalesce(p_invoice_details ->> 'original_invoice_date', ''),
+        other_references = coalesce(p_invoice_details ->> 'other_references', ''),
+        buyer_order_no = coalesce(p_invoice_details ->> 'buyer_order_no', ''),
+        buyer_order_date = coalesce(p_invoice_details ->> 'buyer_order_date', ''),
+        dispatch_doc_no = coalesce(p_invoice_details ->> 'dispatch_doc_no', ''),
+        dispatched_through = coalesce(p_invoice_details ->> 'dispatched_through', ''),
+        destination = coalesce(p_invoice_details ->> 'destination', ''),
+        terms_of_delivery = coalesce(p_invoice_details ->> 'terms_of_delivery', ''),
+        total = v_total
     where id = p_id and organization_id = p_organization_id;
     delete from public.stock_movement_lines
     where organization_id = p_organization_id and movement_id = p_id;
   else
     insert into public.stock_movements(
-      id, organization_id, created_by, type, movement_date, reference, party, party_state, total
+      id, organization_id, created_by, type, movement_date, reference, party, party_state, consignee,
+      payment_mode, other_payment_method, amount_paid, credit_note_no, e_way_bill_no, original_invoice_no, original_invoice_date,
+      other_references, buyer_order_no, buyer_order_date, dispatch_doc_no, dispatched_through,
+      destination, terms_of_delivery, total
     ) values (
       p_id, p_organization_id, auth.uid(), p_type, p_date,
-      coalesce(p_reference, ''), coalesce(p_party, ''), coalesce(p_party_state, ''), v_total
+      coalesce(p_reference, ''), coalesce(p_party, ''), coalesce(p_party_state, ''),
+      coalesce(p_consignee, ''), v_payment_mode, v_other_payment_method, v_amount_paid,
+      coalesce(p_invoice_details ->> 'credit_note_no', ''),
+      coalesce(p_invoice_details ->> 'e_way_bill_no', ''),
+      coalesce(p_invoice_details ->> 'original_invoice_no', ''),
+      coalesce(p_invoice_details ->> 'original_invoice_date', ''),
+      coalesce(p_invoice_details ->> 'other_references', ''),
+      coalesce(p_invoice_details ->> 'buyer_order_no', ''),
+      coalesce(p_invoice_details ->> 'buyer_order_date', ''),
+      coalesce(p_invoice_details ->> 'dispatch_doc_no', ''),
+      coalesce(p_invoice_details ->> 'dispatched_through', ''),
+      coalesce(p_invoice_details ->> 'destination', ''),
+      coalesce(p_invoice_details ->> 'terms_of_delivery', ''),
+      v_total
     );
   end if;
 
@@ -351,7 +465,8 @@ begin
   )
   select
     p_organization_id, p_id, line.product_id, line.quantity, line.rate,
-    coalesce(line.discount, 0), coalesce(line.gst_rate, 0), line.entry_quantity, line.entry_unit, line.entry_rate
+    coalesce(line.discount, 0), case when p_type = 'out' then 18 else coalesce(line.gst_rate, 0) end,
+    line.entry_quantity, line.entry_unit, line.entry_rate
   from jsonb_to_recordset(p_lines) as line(
     product_id uuid, quantity numeric, rate numeric, discount numeric, gst_rate numeric,
     entry_quantity numeric, entry_unit text, entry_rate numeric
@@ -378,7 +493,7 @@ begin
       end if;
     else
       update public.products
-      set sale_rate = v_available, gst_rate = v_gst_rate
+      set sale_rate = v_available
       where id = v_item.product_id and organization_id = p_organization_id;
     end if;
   end loop;
@@ -387,8 +502,59 @@ begin
 end;
 $$;
 
-revoke all on function public.record_stock_movement(uuid, uuid, text, date, text, text, text, jsonb, boolean) from public, anon;
-grant execute on function public.record_stock_movement(uuid, uuid, text, date, text, text, text, jsonb, boolean) to authenticated;
+revoke all on function public.record_stock_movement(uuid, uuid, text, date, text, text, text, jsonb, boolean, text, jsonb) from public, anon;
+grant execute on function public.record_stock_movement(uuid, uuid, text, date, text, text, text, jsonb, boolean, text, jsonb) to authenticated;
+
+create or replace function public.set_stock_movement_payment_history(
+  p_organization_id uuid,
+  p_id uuid,
+  p_payment_history jsonb
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_payment jsonb;
+  v_amount numeric;
+  v_payment_date date;
+  v_payment_mode text;
+begin
+  if not public.is_organization_member(p_organization_id) then
+    raise exception 'You are not a member of this organization.';
+  end if;
+  if jsonb_typeof(p_payment_history) is distinct from 'array' then
+    raise exception 'Payment history must be a list.';
+  end if;
+
+  for v_payment in select value from jsonb_array_elements(p_payment_history)
+  loop
+    if jsonb_typeof(v_payment) is distinct from 'object'
+       or nullif(btrim(v_payment ->> 'id'), '') is null
+       or coalesce(v_payment ->> 'date', '') !~ '^\d{4}-\d{2}-\d{2}$'
+       or coalesce(v_payment ->> 'amount', '') !~ '^-?\d+(\.\d+)?$' then
+      raise exception 'A payment history entry is invalid.';
+    end if;
+    v_amount := (v_payment ->> 'amount')::numeric;
+    v_payment_date := (v_payment ->> 'date')::date;
+    v_payment_mode := lower(btrim(coalesce(v_payment ->> 'paymentMode', '')));
+    if v_amount = 0 or v_payment_mode not in ('', 'upi', 'cash', 'other') then
+      raise exception 'A payment history entry has an invalid amount or payment mode.';
+    end if;
+  end loop;
+
+  update public.stock_movements
+  set payment_history = p_payment_history
+  where id = p_id and organization_id = p_organization_id;
+  if not found then
+    raise exception 'The stock movement for payment history was not found.';
+  end if;
+end;
+$$;
+
+revoke all on function public.set_stock_movement_payment_history(uuid, uuid, jsonb) from public, anon;
+grant execute on function public.set_stock_movement_payment_history(uuid, uuid, jsonb) to authenticated;
 
 do $$
 begin

@@ -17,15 +17,26 @@ secret keys or passwords in this file.
 To apply schema fixes, run the complete [`supabase/schema.sql`](./supabase/schema.sql)
 file again in this project's SQL Editor. It replaces the function definitions
 and policies without deleting inventory data. Apply the updated schema before
-using box conversions, GST bills, or editing records that have already synced.
-The schema stores product and line GST rates plus each party's state so purchase
-bills and sales invoices keep their tax details when synced. Seller name,
-address, GSTIN, and state are configured separately in each device's invoice
-settings and are not shared through Supabase.
+using box conversions, GST bills, payment tracking, or editing records that
+have already synced. The updated schema adds Buyer and Consignee, paid amounts,
+payment modes, credit note/e-Way bill numbers, and sales invoice
+reference/dispatch details to the movement RPC. It also grants the required
+product table permissions while keeping stock changes restricted to the
+movement RPC. Existing movements are treated as fully paid during the
+migration; new movements start unpaid unless an amount paid is entered. The
+schema stores product and line GST rates plus each party's state so movements
+keep their tax details when synced. Seller name, address, GSTIN, and state are
+configured separately in each device's invoice settings and are not shared
+through Supabase.
+
+If Sync reports **permission denied for table products**, apply the complete
+updated schema above, then select **Sync now**. Changes waiting locally remain
+queued until they sync successfully.
 
 Products → **Stock availability** shows all products and their remaining
-quantities, including out-of-stock items. Purchase bills and sales invoices can
-be printed or saved as PDF from **All records**.
+quantities, including out-of-stock items. Sales invoices can be printed or
+saved as PDF from **All records**; purchase records retain the supplier's bill
+reference but do not generate a purchase invoice.
 
 ## Add users to this workspace
 

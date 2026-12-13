@@ -3,6 +3,8 @@ const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
+const salesGstRate = 18;
+
 function openDatabase(directory) {
   fs.mkdirSync(directory, { recursive: true });
   const db = new Database(path.join(directory, "stock-management.sqlite"));
@@ -30,6 +32,22 @@ function openDatabase(directory) {
       reference TEXT NOT NULL DEFAULT '',
       party TEXT NOT NULL DEFAULT '',
       party_state TEXT NOT NULL DEFAULT '',
+      consignee TEXT NOT NULL DEFAULT '',
+      payment_mode TEXT NOT NULL DEFAULT '',
+      other_payment_method TEXT NOT NULL DEFAULT '',
+      amount_paid REAL NOT NULL DEFAULT 0,
+      payment_history TEXT NOT NULL DEFAULT '[]',
+      credit_note_no TEXT NOT NULL DEFAULT '',
+      e_way_bill_no TEXT NOT NULL DEFAULT '',
+      original_invoice_no TEXT NOT NULL DEFAULT '',
+      original_invoice_date TEXT NOT NULL DEFAULT '',
+      other_references TEXT NOT NULL DEFAULT '',
+      buyer_order_no TEXT NOT NULL DEFAULT '',
+      buyer_order_date TEXT NOT NULL DEFAULT '',
+      dispatch_doc_no TEXT NOT NULL DEFAULT '',
+      dispatched_through TEXT NOT NULL DEFAULT '',
+      destination TEXT NOT NULL DEFAULT '',
+      terms_of_delivery TEXT NOT NULL DEFAULT '',
       total REAL NOT NULL CHECK(total >= 0),
       sync_status TEXT NOT NULL DEFAULT 'pending'
     );
@@ -75,6 +93,33 @@ function openDatabase(directory) {
   if (!movementColumns.some((column) => column.name === "party_state")) {
     db.exec("ALTER TABLE movements ADD COLUMN party_state TEXT NOT NULL DEFAULT ''");
   }
+  if (!movementColumns.some((column) => column.name === "consignee")) {
+    db.exec("ALTER TABLE movements ADD COLUMN consignee TEXT NOT NULL DEFAULT ''");
+  }
+  if (!movementColumns.some((column) => column.name === "amount_paid")) {
+    db.exec("ALTER TABLE movements ADD COLUMN amount_paid REAL NOT NULL DEFAULT 0");
+    db.exec("UPDATE movements SET amount_paid = ROUND(total)");
+  }
+  for (const column of [
+    ["payment_mode", "TEXT NOT NULL DEFAULT ''"],
+    ["other_payment_method", "TEXT NOT NULL DEFAULT ''"],
+    ["payment_history", "TEXT NOT NULL DEFAULT '[]'"],
+    ["credit_note_no", "TEXT NOT NULL DEFAULT ''"],
+    ["e_way_bill_no", "TEXT NOT NULL DEFAULT ''"],
+    ["original_invoice_no", "TEXT NOT NULL DEFAULT ''"],
+    ["original_invoice_date", "TEXT NOT NULL DEFAULT ''"],
+    ["other_references", "TEXT NOT NULL DEFAULT ''"],
+    ["buyer_order_no", "TEXT NOT NULL DEFAULT ''"],
+    ["buyer_order_date", "TEXT NOT NULL DEFAULT ''"],
+    ["dispatch_doc_no", "TEXT NOT NULL DEFAULT ''"],
+    ["dispatched_through", "TEXT NOT NULL DEFAULT ''"],
+    ["destination", "TEXT NOT NULL DEFAULT ''"],
+    ["terms_of_delivery", "TEXT NOT NULL DEFAULT ''"],
+  ]) {
+    if (!movementColumns.some((existing) => existing.name === column[0])) {
+      db.exec(`ALTER TABLE movements ADD COLUMN ${column[0]} ${column[1]}`);
+    }
+  }
   const movementLineColumns = db.prepare("PRAGMA table_info(movement_lines)").all();
   if (!movementLineColumns.some((column) => column.name === "gst_rate")) {
     db.exec("ALTER TABLE movement_lines ADD COLUMN gst_rate REAL NOT NULL DEFAULT 0 CHECK(gst_rate >= 0 AND gst_rate <= 100)");
@@ -88,6 +133,7 @@ function openDatabase(directory) {
   if (!movementLineColumns.some((column) => column.name === "entry_rate")) {
     db.exec("ALTER TABLE movement_lines ADD COLUMN entry_rate REAL CHECK(entry_rate IS NULL OR entry_rate >= 0)");
   }
+  migrateSalesGst18(db);
   return db;
 }
 
@@ -97,6 +143,92 @@ function finiteNumber(value, label, minimum = 0) {
     throw new Error(`${label} must be ${minimum === 0 ? "zero or more" : "greater than zero"}.`);
   }
   return number;
+}
+
+function normalizePaymentHistory(value) {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error("Payment history must be a list.");
+  return value.map((entry) => {
+    if (!entry || typeof entry !== "object") throw new Error("A payment history entry is invalid.");
+    const id = requiredText(entry.id, "Payment history ID");
+    const date = requiredText(entry.date, "Payment date");
+    const amount = Number(entry.amount);
+    if (!Number.isFinite(amount) || Math.abs(amount) < 1e-8) {
+      throw new Error("Payment history amount must be a non-zero number.");
+    }
+    const paymentMode = typeof entry.paymentMode === "string" ? entry.paymentMode.trim().toLowerCase() : "";
+    if (!["", "upi", "cash", "other"].includes(paymentMode)) {
+      throw new Error("Payment history has an invalid payment mode.");
+    }
+    if (entry.entryType != null && !["balance_adjustment", "account_payment"].includes(entry.entryType)) {
+      throw new Error("Payment history has an invalid entry type.");
+    }
+    if (entry.note != null && typeof entry.note !== "string") {
+      throw new Error("Payment history note must be text.");
+    }
+    return {
+      id,
+      date,
+      amount: Math.round((amount + Number.EPSILON) * 100) / 100,
+      paymentMode,
+      otherPaymentMethod: typeof entry.otherPaymentMethod === "string" ? entry.otherPaymentMethod.trim() : "",
+      ...(entry.entryType === "balance_adjustment" ? { entryType: "balance_adjustment" } : {}),
+      ...(entry.entryType === "account_payment" ? { entryType: "account_payment" } : {}),
+      ...(typeof entry.note === "string" ? { note: entry.note.trim() } : {}),
+    };
+  });
+}
+
+function appendPaymentHistory(history, delta, input, payment, fallbackDate) {
+  const entries = normalizePaymentHistory(history);
+  const amount = Math.round((delta + Number.EPSILON) * 100) / 100;
+  if (!amount) return entries;
+  const paymentDate = requiredText(input.paymentDate ?? fallbackDate, "Payment date");
+  return [...entries, {
+    id: randomUUID(),
+    date: paymentDate,
+    amount,
+    paymentMode: amount > 0 ? payment.paymentMode : "",
+    otherPaymentMethod: amount > 0 ? payment.otherPaymentMethod : "",
+  }];
+}
+
+function appendBalanceAdjustment(history, adjustment) {
+  if (!adjustment) return history;
+  const date = requiredText(adjustment.date, "Adjustment date");
+  const amount = Number(adjustment.amount);
+  const roundedAmount = Math.round((amount + Number.EPSILON) * 100) / 100;
+  if (!Number.isFinite(amount) || !roundedAmount) {
+    throw new Error("Balance adjustment must be a non-zero amount.");
+  }
+  return [...history, {
+    id: randomUUID(),
+    date,
+    amount: roundedAmount,
+    paymentMode: "",
+    otherPaymentMethod: "",
+    entryType: "balance_adjustment",
+    note: typeof adjustment.note === "string" ? adjustment.note.trim() : "",
+  }];
+}
+
+function appendAccountPayment(history, payment) {
+  if (!payment) return history;
+  const date = requiredText(payment.date, "Payment date");
+  const amount = Number(payment.amount);
+  const roundedAmount = Math.round((amount + Number.EPSILON) * 100) / 100;
+  if (!Number.isFinite(amount) || roundedAmount <= 0) {
+    throw new Error("Payment amount must be greater than zero.");
+  }
+  return [...history, {
+    id: randomUUID(),
+    date,
+    amount: roundedAmount,
+    paymentMode: "",
+    otherPaymentMethod: "",
+    entryType: "account_payment",
+    note: typeof payment.note === "string" ? payment.note.trim() : "",
+  }];
 }
 
 function requiredText(value, label) {
@@ -165,6 +297,22 @@ function getData(db) {
       reference: row.reference,
       party: row.party,
       partyState: row.party_state ?? "",
+      consignee: row.consignee ?? "",
+      paymentMode: row.payment_mode ?? "",
+      otherPaymentMethod: row.other_payment_method ?? "",
+      amountPaid: row.amount_paid ?? Math.round(row.total),
+      paymentHistory: normalizePaymentHistory(JSON.parse(row.payment_history ?? "[]")),
+      creditNoteNo: row.credit_note_no ?? "",
+      eWayBillNo: row.e_way_bill_no ?? "",
+      originalInvoiceNo: row.original_invoice_no ?? "",
+      originalInvoiceDate: row.original_invoice_date ?? "",
+      otherReferences: row.other_references ?? "",
+      buyerOrderNo: row.buyer_order_no ?? "",
+      buyerOrderDate: row.buyer_order_date ?? "",
+      dispatchDocNo: row.dispatch_doc_no ?? "",
+      dispatchedThrough: row.dispatched_through ?? "",
+      destination: row.destination ?? "",
+      termsOfDelivery: row.terms_of_delivery ?? "",
       total: row.total,
       syncStatus: row.sync_status,
       lines: linesByMovement.get(row.id) ?? [],
@@ -263,6 +411,58 @@ function addProduct(db, input) {
   return getData(db);
 }
 
+function updateProduct(db, id, input) {
+  const productId = requiredText(id, "Product ID");
+  const unit = requiredText(input.unit, "Unit");
+  const existing = db.prepare("SELECT * FROM products WHERE id = ?").get(productId);
+  if (!existing) throw new Error("The product to edit was not found.");
+  if (unit !== existing.unit) {
+    const hasHistory = db.prepare("SELECT 1 FROM movement_lines WHERE product_id = ? LIMIT 1").get(productId);
+    if (existing.stock > 0 || hasHistory) {
+      throw new Error("The stock unit cannot be changed after stock has been recorded.");
+    }
+  }
+  const gstRate = finiteNumber(input.gstRate ?? 0, "GST rate");
+  if (gstRate > 100) throw new Error("GST rate must not exceed 100 percent.");
+  const product = {
+    ...productFromRow(existing),
+    name: requiredText(input.name, "Product name"),
+    hsn: typeof input.hsn === "string" ? input.hsn.trim() : "",
+    unit,
+    piecesPerBox: validatePiecesPerBox(input.piecesPerBox, unit),
+    gstRate,
+    minStock: finiteNumber(input.minStock, "Reorder level"),
+    purchaseRate: finiteNumber(input.purchaseRate ?? existing.purchase_rate, "Purchase rate"),
+    saleRate: finiteNumber(input.saleRate ?? existing.sale_rate, "Sale rate"),
+    syncStatus: "pending",
+  };
+  const transaction = db.transaction(() => {
+    db.prepare(`
+      UPDATE products
+      SET name = ?, hsn = ?, unit = ?, pieces_per_box = ?, gst_rate = ?, min_stock = ?,
+        purchase_rate = ?, sale_rate = ?, sync_status = 'pending'
+      WHERE id = ?
+    `).run(
+      product.name, product.hsn, product.unit, product.piecesPerBox, product.gstRate,
+      product.minStock, product.purchaseRate, product.saleRate, productId,
+    );
+    addOutbox(db, "product", productId, {
+      id: productId,
+      name: product.name,
+      hsn: product.hsn,
+      unit: product.unit,
+      piecesPerBox: product.piecesPerBox,
+      gstRate: product.gstRate,
+      minStock: product.minStock,
+      purchaseRate: product.purchaseRate,
+      saleRate: product.saleRate,
+      replaceExisting: true,
+    });
+  });
+  transaction();
+  return getData(db);
+}
+
 function normalizeLines(lines) {
   if (!Array.isArray(lines) || lines.length === 0) {
     throw new Error("Add at least one product line.");
@@ -284,17 +484,97 @@ function normalizeLines(lines) {
   });
 }
 
-function movementTotal(lines) {
+function normalizeSalesLines(type, lines) {
+  return type === "out" ? lines.map((line) => ({ ...line, gstRate: salesGstRate })) : lines;
+}
+
+function movementTotal(lines, type) {
+  if (type === "out") {
+    const rawTaxableTotal = lines.reduce(
+      (sum, line) => sum + line.quantity * line.rate * (1 - line.discount / 100),
+      0,
+    );
+    const taxableTotal = Math.round((rawTaxableTotal + Number.EPSILON) * 100) / 100;
+    const componentTax = Math.round((taxableTotal * 0.09 + Number.EPSILON) * 100) / 100;
+    return Math.round((taxableTotal + componentTax * 2 + Number.EPSILON) * 100) / 100;
+  }
   return lines.reduce(
     (sum, line) => sum + line.quantity * line.rate * (1 - line.discount / 100) * (1 + (line.gstRate ?? 0) / 100),
     0,
   );
 }
 
+function normalizeMovementPayment(input, total, defaultAmountPaid = 0, allowExistingOverpayment = false) {
+  const paymentMode = typeof input.paymentMode === "string" ? input.paymentMode.trim().toLowerCase() : "";
+  if (!["", "upi", "cash", "other"].includes(paymentMode)) {
+    throw new Error("Choose UPI, Cash, or Other as the payment mode.");
+  }
+  const otherPaymentMethod = typeof input.otherPaymentMethod === "string" ? input.otherPaymentMethod.trim() : "";
+  const amountPaid = finiteNumber(input.amountPaid ?? defaultAmountPaid, "Amount paid");
+  if (!allowExistingOverpayment && amountPaid > Math.round(total) + 1e-8) {
+    throw new Error("Amount paid cannot exceed the rounded invoice total.");
+  }
+  if (paymentMode === "other" && !otherPaymentMethod) {
+    throw new Error("Enter the other payment method.");
+  }
+  const text = (value) => typeof value === "string" ? value.trim() : "";
+  return {
+    paymentMode,
+    otherPaymentMethod,
+    amountPaid,
+    creditNoteNo: text(input.creditNoteNo),
+    eWayBillNo: text(input.eWayBillNo),
+    originalInvoiceNo: text(input.originalInvoiceNo),
+    originalInvoiceDate: text(input.originalInvoiceDate),
+    otherReferences: text(input.otherReferences),
+    buyerOrderNo: text(input.buyerOrderNo),
+    buyerOrderDate: text(input.buyerOrderDate),
+    dispatchDocNo: text(input.dispatchDocNo),
+    dispatchedThrough: text(input.dispatchedThrough),
+    destination: text(input.destination),
+    termsOfDelivery: text(input.termsOfDelivery),
+  };
+}
+
+function migrateSalesGst18(db) {
+  if (db.prepare("SELECT value FROM app_settings WHERE key = ?").get("migration.sales-gst-18")?.value === "1") {
+    return;
+  }
+  const transaction = db.transaction(() => {
+    const sales = db.prepare("SELECT id FROM movements WHERE type = 'out'").all();
+    const updateLineRate = db.prepare("UPDATE movement_lines SET gst_rate = ? WHERE movement_id = ?");
+    const getLines = db.prepare(`
+      SELECT product_id AS productId, quantity, rate, discount, gst_rate AS gstRate,
+        entry_quantity AS entryQuantity, entry_unit AS entryUnit, entry_rate AS entryRate
+      FROM movement_lines WHERE movement_id = ?
+    `);
+    const updateTotal = db.prepare("UPDATE movements SET total = ? WHERE id = ?");
+    const queued = db.prepare(`
+      SELECT id, payload FROM sync_outbox
+      WHERE operation = 'movement' AND entity_id = ? AND status IN ('pending', 'conflict')
+    `);
+    const updateQueued = db.prepare("UPDATE sync_outbox SET payload = ? WHERE id = ?");
+    for (const { id } of sales) {
+      const lines = normalizeSalesLines("out", getLines.all(id));
+      const total = movementTotal(lines, "out");
+      updateLineRate.run(salesGstRate, id);
+      updateTotal.run(total, id);
+      for (const item of queued.all(id)) {
+        const payload = JSON.parse(item.payload);
+        updateQueued.run(JSON.stringify({ ...payload, total, lines }), item.id);
+      }
+    }
+    db.prepare("INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, '1')")
+      .run("migration.sales-gst-18");
+  });
+  transaction();
+}
+
 function recordMovement(db, type, input) {
   if (type !== "in" && type !== "out") throw new Error("Movement type must be stock in or stock out.");
   const date = requiredText(input.date, "Date");
-  const lines = normalizeLines(input.lines);
+  const lines = normalizeSalesLines(type, normalizeLines(input.lines));
+  const total = movementTotal(lines, type);
   const movement = {
     id: randomUUID(),
     type,
@@ -302,9 +582,12 @@ function recordMovement(db, type, input) {
     reference: typeof input.reference === "string" ? input.reference.trim() : "",
     party: typeof input.party === "string" ? input.party.trim() : "",
     partyState: typeof input.partyState === "string" ? input.partyState.trim() : "",
+    consignee: typeof input.consignee === "string" ? input.consignee.trim() : "",
+    ...normalizeMovementPayment(input, total),
     lines,
-    total: movementTotal(lines),
+    total,
   };
+  movement.paymentHistory = appendPaymentHistory([], movement.amountPaid, input, movement, date);
 
   const transaction = db.transaction(() => {
     const requested = new Map();
@@ -329,9 +612,18 @@ function recordMovement(db, type, input) {
     }
 
     db.prepare(`
-      INSERT INTO movements(id, type, date, reference, party, party_state, total, sync_status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
-    `).run(movement.id, movement.type, movement.date, movement.reference, movement.party, movement.partyState, movement.total);
+      INSERT INTO movements(
+        id, type, date, reference, party, party_state, consignee, payment_mode, other_payment_method,
+        amount_paid, payment_history, credit_note_no, e_way_bill_no, original_invoice_no, original_invoice_date, other_references, buyer_order_no,
+        buyer_order_date, dispatch_doc_no, dispatched_through, destination, terms_of_delivery, total, sync_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+    `).run(
+      movement.id, movement.type, movement.date, movement.reference, movement.party, movement.partyState,
+      movement.consignee, movement.paymentMode, movement.otherPaymentMethod, movement.amountPaid, JSON.stringify(movement.paymentHistory),
+      movement.creditNoteNo, movement.eWayBillNo, movement.originalInvoiceNo, movement.originalInvoiceDate, movement.otherReferences,
+      movement.buyerOrderNo, movement.buyerOrderDate, movement.dispatchDocNo, movement.dispatchedThrough,
+      movement.destination, movement.termsOfDelivery, movement.total,
+    );
 
     const insertLine = db.prepare(`
       INSERT INTO movement_lines(movement_id, product_id, quantity, rate, discount, gst_rate, entry_quantity, entry_unit, entry_rate)
@@ -354,8 +646,8 @@ function recordMovement(db, type, input) {
             .run(quantity, latestLine.rate, latestLine.gstRate ?? 0, productId);
         }
       } else {
-        db.prepare("UPDATE products SET stock = stock - ?, sale_rate = ?, gst_rate = ? WHERE id = ?")
-          .run(quantity, latestLine.rate, latestLine.gstRate ?? 0, productId);
+        db.prepare("UPDATE products SET stock = stock - ?, sale_rate = ? WHERE id = ?")
+          .run(quantity, latestLine.rate, productId);
       }
     }
 
@@ -368,12 +660,38 @@ function recordMovement(db, type, input) {
 function updateMovement(db, id, input) {
   const movementId = requiredText(id, "Movement ID");
   const date = requiredText(input.date, "Date");
-  const lines = normalizeLines(input.lines);
-  const total = movementTotal(lines);
+  const inputLines = normalizeLines(input.lines);
 
   const transaction = db.transaction(() => {
     const previous = db.prepare("SELECT * FROM movements WHERE id = ?").get(movementId);
     if (!previous) throw new Error("The movement to edit was not found.");
+    const lines = normalizeSalesLines(previous.type, inputLines);
+    const total = movementTotal(lines, previous.type);
+    const amountPaid = input.amountPaid ?? previous.amount_paid ?? Math.round(previous.total);
+    const payment = normalizeMovementPayment({
+      paymentMode: previous.payment_mode ?? "",
+      otherPaymentMethod: previous.other_payment_method ?? "",
+      creditNoteNo: previous.credit_note_no ?? "",
+      eWayBillNo: previous.e_way_bill_no ?? "",
+      originalInvoiceNo: previous.original_invoice_no ?? "",
+      originalInvoiceDate: previous.original_invoice_date ?? "",
+      otherReferences: previous.other_references ?? "",
+      buyerOrderNo: previous.buyer_order_no ?? "",
+      buyerOrderDate: previous.buyer_order_date ?? "",
+      dispatchDocNo: previous.dispatch_doc_no ?? "",
+      dispatchedThrough: previous.dispatched_through ?? "",
+      destination: previous.destination ?? "",
+      termsOfDelivery: previous.terms_of_delivery ?? "",
+      ...input,
+      amountPaid,
+    }, total, 0, amountPaid <= (previous.amount_paid ?? 0) + 1e-8);
+    const paymentHistory = appendAccountPayment(appendBalanceAdjustment(appendPaymentHistory(
+      JSON.parse(previous.payment_history ?? "[]"),
+      payment.amountPaid - (previous.amount_paid ?? 0),
+      input,
+      payment,
+      date,
+    ), input.balanceAdjustment), input.accountPayment);
     const oldLines = db.prepare(`
       SELECT product_id AS productId, quantity, rate, discount, entry_quantity AS entryQuantity,
         gst_rate AS gstRate, entry_unit AS entryUnit, entry_rate AS entryRate
@@ -401,13 +719,33 @@ function updateMovement(db, id, input) {
     }
 
     db.prepare(`
-      UPDATE movements SET date = ?, reference = ?, party = ?, party_state = ?, total = ?, sync_status = 'pending'
+      UPDATE movements SET date = ?, reference = ?, party = ?, party_state = ?, consignee = ?,
+        payment_mode = ?, other_payment_method = ?, amount_paid = ?, payment_history = ?, credit_note_no = ?, e_way_bill_no = ?, original_invoice_no = ?,
+        original_invoice_date = ?, other_references = ?, buyer_order_no = ?, buyer_order_date = ?,
+        dispatch_doc_no = ?, dispatched_through = ?, destination = ?, terms_of_delivery = ?,
+        total = ?, sync_status = 'pending'
       WHERE id = ?
     `).run(
       date,
       typeof input.reference === "string" ? input.reference.trim() : "",
       typeof input.party === "string" ? input.party.trim() : "",
       typeof input.partyState === "string" ? input.partyState.trim() : "",
+      typeof input.consignee === "string" ? input.consignee.trim() : "",
+      payment.paymentMode,
+      payment.otherPaymentMethod,
+      payment.amountPaid,
+      JSON.stringify(paymentHistory),
+      payment.creditNoteNo,
+      payment.eWayBillNo,
+      payment.originalInvoiceNo,
+      payment.originalInvoiceDate,
+      payment.otherReferences,
+      payment.buyerOrderNo,
+      payment.buyerOrderDate,
+      payment.dispatchDocNo,
+      payment.dispatchedThrough,
+      payment.destination,
+      payment.termsOfDelivery,
       total,
       movementId,
     );
@@ -432,8 +770,12 @@ function updateMovement(db, id, input) {
       for (const productId of new Set(lines.map((line) => line.productId))) {
         const latestLine = [...lines].reverse().find((line) => line.productId === productId);
         const rateColumn = previous.type === "in" ? "purchase_rate" : "sale_rate";
-        db.prepare(`UPDATE products SET ${rateColumn} = ?, gst_rate = ? WHERE id = ?`)
-          .run(latestLine.rate, latestLine.gstRate ?? 0, productId);
+        if (previous.type === "in") {
+          db.prepare("UPDATE products SET purchase_rate = ?, gst_rate = ? WHERE id = ?")
+            .run(latestLine.rate, latestLine.gstRate ?? 0, productId);
+        } else {
+          db.prepare("UPDATE products SET sale_rate = ? WHERE id = ?").run(latestLine.rate, productId);
+        }
       }
     }
 
@@ -444,6 +786,9 @@ function updateMovement(db, id, input) {
       reference: typeof input.reference === "string" ? input.reference.trim() : "",
       party: typeof input.party === "string" ? input.party.trim() : "",
       partyState: typeof input.partyState === "string" ? input.partyState.trim() : "",
+      consignee: typeof input.consignee === "string" ? input.consignee.trim() : "",
+      ...payment,
+      paymentHistory,
       total,
       lines,
       replaceExisting: true,
@@ -484,16 +829,34 @@ function insertProduct(db, product, syncStatus) {
 }
 
 function insertMovement(db, movement, syncStatus) {
+  const lines = normalizeSalesLines(movement.type, normalizeLines(movement.lines));
+  const total = movementTotal(lines, movement.type);
+  const payment = normalizeMovementPayment(
+    movement,
+    total,
+    movement.amountPaid == null ? Math.round(total) : 0,
+    true,
+  );
+  const paymentHistory = normalizePaymentHistory(movement.paymentHistory);
   db.prepare(`
-    INSERT INTO movements(id, type, date, reference, party, party_state, total, sync_status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(movement.id, movement.type, movement.date, movement.reference ?? "", movement.party ?? "", movement.partyState ?? "", movement.total, syncStatus);
+    INSERT INTO movements(
+      id, type, date, reference, party, party_state, consignee, payment_mode, other_payment_method,
+      amount_paid, payment_history, credit_note_no, e_way_bill_no, original_invoice_no, original_invoice_date, other_references, buyer_order_no,
+      buyer_order_date, dispatch_doc_no, dispatched_through, destination, terms_of_delivery, total, sync_status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    movement.id, movement.type, movement.date, movement.reference ?? "", movement.party ?? "",
+    movement.partyState ?? "", movement.consignee ?? "", payment.paymentMode, payment.otherPaymentMethod,
+    payment.amountPaid, JSON.stringify(paymentHistory), payment.creditNoteNo, payment.eWayBillNo, payment.originalInvoiceNo, payment.originalInvoiceDate, payment.otherReferences,
+    payment.buyerOrderNo, payment.buyerOrderDate, payment.dispatchDocNo, payment.dispatchedThrough,
+    payment.destination, payment.termsOfDelivery, total, syncStatus,
+  );
 
   const insertLine = db.prepare(`
     INSERT INTO movement_lines(movement_id, product_id, quantity, rate, discount, gst_rate, entry_quantity, entry_unit, entry_rate)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  for (const line of movement.lines) {
+  for (const line of lines) {
     insertLine.run(
       movement.id, line.productId, line.quantity, line.rate, line.discount ?? 0,
       line.gstRate ?? 0,
@@ -544,7 +907,28 @@ function replaceFromCloud(db, snapshot) {
       if (item.operation === "product") {
         const existing = db.prepare("SELECT id FROM products WHERE id = ?").get(item.entity_id);
         if (existing) {
-          db.prepare("UPDATE sync_outbox SET status = 'synced', error = NULL WHERE id = ?").run(item.id);
+          if (item.payload.replaceExisting !== true) {
+            db.prepare("UPDATE sync_outbox SET status = 'synced', error = NULL WHERE id = ?").run(item.id);
+            continue;
+          }
+          const product = item.payload;
+          db.prepare(`
+            UPDATE products
+            SET name = ?, hsn = ?, unit = ?, pieces_per_box = ?, gst_rate = ?, min_stock = ?,
+              purchase_rate = ?, sale_rate = ?, sync_status = ?
+            WHERE id = ?
+          `).run(
+            requiredText(product.name, "Product name"),
+            typeof product.hsn === "string" ? product.hsn : "",
+            requiredText(product.unit, "Unit"),
+            validatePiecesPerBox(product.piecesPerBox, requiredText(product.unit, "Unit")),
+            finiteNumber(product.gstRate ?? 0, "GST rate"),
+            finiteNumber(product.minStock, "Reorder level"),
+            finiteNumber(product.purchaseRate ?? 0, "Purchase rate"),
+            finiteNumber(product.saleRate ?? 0, "Sale rate"),
+            item.status,
+            item.entity_id,
+          );
           continue;
         }
         const product = item.payload;
@@ -556,6 +940,15 @@ function replaceFromCloud(db, snapshot) {
       }
 
       const movement = item.payload;
+      if (movement.type !== "in" && movement.type !== "out") throw new Error("A queued movement has an invalid type.");
+      movement.lines = normalizeSalesLines(movement.type, normalizeLines(movement.lines));
+      const movementTotalValue = movementTotal(movement.lines, movement.type);
+      const payment = normalizeMovementPayment(
+        movement,
+        movementTotalValue,
+        movement.amountPaid == null ? Math.round(movementTotalValue) : 0,
+        true,
+      );
       if (cloudMovementIds.has(item.entity_id)) {
         if (movement.replaceExisting !== true) {
           db.prepare("UPDATE sync_outbox SET status = 'synced', error = NULL WHERE id = ?").run(item.id);
@@ -585,8 +978,19 @@ function replaceFromCloud(db, snapshot) {
           }
         }
         if (conflict) {
-          db.prepare("UPDATE movements SET date = ?, reference = ?, party = ?, party_state = ?, total = ?, sync_status = 'conflict' WHERE id = ?")
-            .run(movement.date, movement.reference ?? "", movement.party ?? "", movement.partyState ?? "", movement.total, item.entity_id);
+          db.prepare(`
+            UPDATE movements SET date = ?, reference = ?, party = ?, party_state = ?, consignee = ?,
+              payment_mode = ?, other_payment_method = ?, amount_paid = ?, credit_note_no = ?, e_way_bill_no = ?, original_invoice_no = ?,
+              original_invoice_date = ?, other_references = ?, buyer_order_no = ?, buyer_order_date = ?,
+              dispatch_doc_no = ?, dispatched_through = ?, destination = ?, terms_of_delivery = ?,
+              total = ?, sync_status = 'conflict' WHERE id = ?
+          `).run(
+            movement.date, movement.reference ?? "", movement.party ?? "", movement.partyState ?? "",
+            movement.consignee ?? "", payment.paymentMode, payment.otherPaymentMethod, payment.amountPaid,
+            payment.creditNoteNo, payment.eWayBillNo, payment.originalInvoiceNo, payment.originalInvoiceDate, payment.otherReferences, payment.buyerOrderNo,
+            payment.buyerOrderDate, payment.dispatchDocNo, payment.dispatchedThrough, payment.destination,
+            payment.termsOfDelivery, movementTotalValue, item.entity_id,
+          );
           db.prepare("DELETE FROM movement_lines WHERE movement_id = ?").run(item.entity_id);
           const insertLine = db.prepare(`
             INSERT INTO movement_lines(movement_id, product_id, quantity, rate, discount, gst_rate, entry_quantity, entry_unit, entry_rate)
@@ -601,8 +1005,19 @@ function replaceFromCloud(db, snapshot) {
           db.prepare("UPDATE sync_outbox SET status = 'conflict', error = ? WHERE id = ?").run(conflict, item.id);
           continue;
         }
-        db.prepare("UPDATE movements SET date = ?, reference = ?, party = ?, party_state = ?, total = ?, sync_status = 'pending' WHERE id = ?")
-          .run(movement.date, movement.reference ?? "", movement.party ?? "", movement.partyState ?? "", movement.total, item.entity_id);
+        db.prepare(`
+          UPDATE movements SET date = ?, reference = ?, party = ?, party_state = ?, consignee = ?,
+            payment_mode = ?, other_payment_method = ?, amount_paid = ?, credit_note_no = ?, e_way_bill_no = ?, original_invoice_no = ?,
+            original_invoice_date = ?, other_references = ?, buyer_order_no = ?, buyer_order_date = ?,
+            dispatch_doc_no = ?, dispatched_through = ?, destination = ?, terms_of_delivery = ?,
+            total = ?, sync_status = 'pending' WHERE id = ?
+        `).run(
+          movement.date, movement.reference ?? "", movement.party ?? "", movement.partyState ?? "",
+          movement.consignee ?? "", payment.paymentMode, payment.otherPaymentMethod, payment.amountPaid,
+          payment.creditNoteNo, payment.eWayBillNo, payment.originalInvoiceNo, payment.originalInvoiceDate, payment.otherReferences, payment.buyerOrderNo,
+          payment.buyerOrderDate, payment.dispatchDocNo, payment.dispatchedThrough, payment.destination,
+          payment.termsOfDelivery, movementTotalValue, item.entity_id,
+        );
         db.prepare("DELETE FROM movement_lines WHERE movement_id = ?").run(item.entity_id);
         const insertLine = db.prepare(`
           INSERT INTO movement_lines(movement_id, product_id, quantity, rate, discount, gst_rate, entry_quantity, entry_unit, entry_rate)
@@ -654,10 +1069,12 @@ function replaceFromCloud(db, snapshot) {
         if (movement.type === "in" && isOpeningStockMovement(movement)) {
           db.prepare(`UPDATE products SET stock = stock ${direction} ? WHERE id = ?`)
             .run(quantity, productId);
-        } else {
-          const rateColumn = movement.type === "in" ? "purchase_rate" : "sale_rate";
-          db.prepare(`UPDATE products SET stock = stock ${direction} ?, ${rateColumn} = ?, gst_rate = ? WHERE id = ?`)
+        } else if (movement.type === "in") {
+          db.prepare("UPDATE products SET stock = stock + ?, purchase_rate = ?, gst_rate = ? WHERE id = ?")
             .run(quantity, latestLine.rate, latestLine.gstRate ?? 0, productId);
+        } else {
+          db.prepare("UPDATE products SET stock = stock - ?, sale_rate = ? WHERE id = ?")
+            .run(quantity, latestLine.rate, productId);
         }
       }
     }
@@ -697,11 +1114,12 @@ function importLegacyData(db, legacy) {
 
   const movements = legacy.movements.map((movement) => {
     if (movement.type !== "in" && movement.type !== "out") throw new Error("A previous movement has an invalid type.");
-    const lines = normalizeLines(movement.lines).map((line) => {
+    const lines = normalizeSalesLines(movement.type, normalizeLines(movement.lines)).map((line) => {
       const productId = productIds.get(line.productId);
       if (!productId) throw new Error("A previous movement refers to a product that does not exist.");
       return { ...line, productId };
     });
+    const total = movementTotal(lines, movement.type);
     return {
       id: randomUUID(),
       type: movement.type,
@@ -709,8 +1127,10 @@ function importLegacyData(db, legacy) {
       reference: typeof movement.reference === "string" ? movement.reference : "",
       party: typeof movement.party === "string" ? movement.party : "",
       partyState: typeof movement.partyState === "string" ? movement.partyState : "",
+      consignee: typeof movement.consignee === "string" ? movement.consignee : "",
+      ...normalizeMovementPayment(movement, total, Math.round(total), true),
       lines,
-      total: movementTotal(lines),
+      total,
     };
   });
 
@@ -745,8 +1165,8 @@ function importLegacyData(db, legacy) {
               .run(quantity, latestLine.rate, latestLine.gstRate ?? 0, productId);
           }
         } else {
-          db.prepare("UPDATE products SET stock = stock - ?, sale_rate = ?, gst_rate = ? WHERE id = ?")
-            .run(quantity, latestLine.rate, latestLine.gstRate ?? 0, productId);
+          db.prepare("UPDATE products SET stock = stock - ?, sale_rate = ? WHERE id = ?")
+            .run(quantity, latestLine.rate, productId);
         }
       }
       addOutbox(db, "movement", movement.id, movement);
@@ -772,6 +1192,7 @@ module.exports = {
   markOutbox,
   openDatabase,
   recordMovement,
+  updateProduct,
   updateMovement,
   replaceFromCloud,
   saveConfig,

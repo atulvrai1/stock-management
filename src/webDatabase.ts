@@ -30,6 +30,8 @@ interface InventoryDatabase extends DBSchema {
 
 const databaseName = "stock-management-mobile";
 const databaseVersion = 1;
+const salesGstRate = 18;
+const salesGstMigrationKey = "migration.sales-gst-18";
 const cloudSettingKeys = {
   supabaseUrl: "cloud.url",
   supabaseAnonKey: "cloud.anonKey",
@@ -46,6 +48,9 @@ function openInventoryDatabase() {
       db.createObjectStore("outbox", { autoIncrement: true });
       db.createObjectStore("settings", { keyPath: "key" });
     },
+  }).then(async (db) => {
+    await migrateSalesGst18(db);
+    return db;
   });
   return databasePromise;
 }
@@ -102,11 +107,228 @@ function normalizeLines(value: unknown): LocalMovementLine[] {
   });
 }
 
-function movementTotal(lines: LocalMovementLine[]): number {
+function normalizeSalesLines(type: StockMovementType, lines: LocalMovementLine[]): LocalMovementLine[] {
+  return type === "out" ? lines.map((line) => ({ ...line, gstRate: salesGstRate })) : lines;
+}
+
+function movementTotal(lines: LocalMovementLine[], type: StockMovementType): number {
+  if (type === "out") {
+    const rawTaxableTotal = lines.reduce(
+      (sum, line) => sum + line.quantity * line.rate * (1 - line.discount / 100),
+      0,
+    );
+    const taxableTotal = Math.round((rawTaxableTotal + Number.EPSILON) * 100) / 100;
+    const componentTax = Math.round((taxableTotal * 0.09 + Number.EPSILON) * 100) / 100;
+    return Math.round((taxableTotal + componentTax * 2 + Number.EPSILON) * 100) / 100;
+  }
   return lines.reduce(
     (sum, line) => sum + line.quantity * line.rate * (1 - line.discount / 100) * (1 + (line.gstRate ?? 0) / 100),
     0,
   );
+}
+
+type MovementPaymentInput = {
+  paymentMode?: unknown;
+  otherPaymentMethod?: unknown;
+  amountPaid?: unknown;
+  creditNoteNo?: unknown;
+  eWayBillNo?: unknown;
+  originalInvoiceNo?: unknown;
+  originalInvoiceDate?: unknown;
+  otherReferences?: unknown;
+  buyerOrderNo?: unknown;
+  buyerOrderDate?: unknown;
+  dispatchDocNo?: unknown;
+  dispatchedThrough?: unknown;
+  destination?: unknown;
+  termsOfDelivery?: unknown;
+};
+
+function normalizeMovementPayment(
+  input: MovementPaymentInput,
+  total: number,
+  defaultAmountPaid = 0,
+  allowExistingOverpayment = false,
+) {
+  const paymentMode = typeof input.paymentMode === "string" ? input.paymentMode.trim().toLowerCase() : "";
+  if (!["", "upi", "cash", "other"].includes(paymentMode)) {
+    throw new Error("Choose UPI, Cash, or Other as the payment mode.");
+  }
+  const otherPaymentMethod = typeof input.otherPaymentMethod === "string" ? input.otherPaymentMethod.trim() : "";
+  const amountPaid = finiteNumber(input.amountPaid ?? defaultAmountPaid, "Amount paid");
+  if (!allowExistingOverpayment && amountPaid > Math.round(total) + 1e-8) {
+    throw new Error("Amount paid cannot exceed the rounded invoice total.");
+  }
+  if (paymentMode === "other" && !otherPaymentMethod) {
+    throw new Error("Enter the other payment method.");
+  }
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  return {
+    paymentMode: paymentMode as LocalPaymentMode,
+    otherPaymentMethod,
+    amountPaid,
+    creditNoteNo: text(input.creditNoteNo),
+    eWayBillNo: text(input.eWayBillNo),
+    originalInvoiceNo: text(input.originalInvoiceNo),
+    originalInvoiceDate: text(input.originalInvoiceDate),
+    otherReferences: text(input.otherReferences),
+    buyerOrderNo: text(input.buyerOrderNo),
+    buyerOrderDate: text(input.buyerOrderDate),
+    dispatchDocNo: text(input.dispatchDocNo),
+    dispatchedThrough: text(input.dispatchedThrough),
+    destination: text(input.destination),
+    termsOfDelivery: text(input.termsOfDelivery),
+  };
+}
+
+function normalizePaymentHistory(value: unknown): LocalPaymentHistoryEntry[] {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error("Payment history must be a list.");
+  return value.map((entry) => {
+    if (!isRecord(entry)) throw new Error("A payment history entry is invalid.");
+    const id = requiredText(entry.id, "Payment history ID");
+    const date = requiredText(entry.date, "Payment date");
+    const amount = Number(entry.amount);
+    if (!Number.isFinite(amount) || Math.abs(amount) < 1e-8) {
+      throw new Error("Payment history amount must be a non-zero number.");
+    }
+    const paymentMode = typeof entry.paymentMode === "string" ? entry.paymentMode.trim().toLowerCase() : "";
+    if (!["", "upi", "cash", "other"].includes(paymentMode)) {
+      throw new Error("Payment history has an invalid payment mode.");
+    }
+    if (entry.entryType != null && !["balance_adjustment", "account_payment"].includes(String(entry.entryType))) {
+      throw new Error("Payment history has an invalid entry type.");
+    }
+    if (entry.note != null && typeof entry.note !== "string") {
+      throw new Error("Payment history note must be text.");
+    }
+    return {
+      id,
+      date,
+      amount: Math.round((amount + Number.EPSILON) * 100) / 100,
+      paymentMode: paymentMode as LocalPaymentMode,
+      otherPaymentMethod: typeof entry.otherPaymentMethod === "string" ? entry.otherPaymentMethod.trim() : "",
+      ...(entry.entryType === "balance_adjustment" ? { entryType: "balance_adjustment" as const } : {}),
+      ...(entry.entryType === "account_payment" ? { entryType: "account_payment" as const } : {}),
+      ...(typeof entry.note === "string" ? { note: entry.note.trim() } : {}),
+    };
+  });
+}
+
+function appendPaymentHistory(
+  history: LocalPaymentHistoryEntry[] | undefined,
+  delta: number,
+  input: LocalMovementInput,
+  payment: ReturnType<typeof normalizeMovementPayment>,
+  fallbackDate: string,
+): LocalPaymentHistoryEntry[] {
+  const entries = normalizePaymentHistory(history);
+  const amount = Math.round((delta + Number.EPSILON) * 100) / 100;
+  if (!amount) return entries;
+  return [...entries, {
+    id: crypto.randomUUID(),
+    date: requiredText(input.paymentDate ?? fallbackDate, "Payment date"),
+    amount,
+    paymentMode: amount > 0 ? payment.paymentMode : "",
+    otherPaymentMethod: amount > 0 ? payment.otherPaymentMethod : "",
+  }];
+}
+
+function appendBalanceAdjustment(
+  history: LocalPaymentHistoryEntry[],
+  adjustment: LocalMovementInput["balanceAdjustment"],
+): LocalPaymentHistoryEntry[] {
+  if (!adjustment) return history;
+  const date = requiredText(adjustment.date, "Adjustment date");
+  const amount = Number(adjustment.amount);
+  const roundedAmount = Math.round((amount + Number.EPSILON) * 100) / 100;
+  if (!Number.isFinite(amount) || !roundedAmount) {
+    throw new Error("Balance adjustment must be a non-zero amount.");
+  }
+  return [...history, {
+    id: crypto.randomUUID(),
+    date,
+    amount: roundedAmount,
+    paymentMode: "",
+    otherPaymentMethod: "",
+    entryType: "balance_adjustment",
+    note: typeof adjustment.note === "string" ? adjustment.note.trim() : "",
+  }];
+}
+
+function appendAccountPayment(
+  history: LocalPaymentHistoryEntry[],
+  payment: LocalMovementInput["accountPayment"],
+): LocalPaymentHistoryEntry[] {
+  if (!payment) return history;
+  const date = requiredText(payment.date, "Payment date");
+  const amount = Number(payment.amount);
+  const roundedAmount = Math.round((amount + Number.EPSILON) * 100) / 100;
+  if (!Number.isFinite(amount) || roundedAmount <= 0) {
+    throw new Error("Payment amount must be greater than zero.");
+  }
+  return [...history, {
+    id: crypto.randomUUID(),
+    date,
+    amount: roundedAmount,
+    paymentMode: "",
+    otherPaymentMethod: "",
+    entryType: "account_payment",
+    note: typeof payment.note === "string" ? payment.note.trim() : "",
+  }];
+}
+
+function normalizeStoredMovement(movement: LocalMovement): LocalMovement {
+  const lines = normalizeSalesLines(movement.type, movement.lines);
+  const total = movement.type === "out" ? movementTotal(lines, movement.type) : movement.total ?? movementTotal(lines, movement.type);
+  return {
+    ...movement,
+    lines,
+    total,
+    paymentHistory: normalizePaymentHistory(movement.paymentHistory),
+    ...normalizeMovementPayment(movement, total, Math.round(total), true),
+  };
+}
+
+async function migrateSalesGst18(db: IDBPDatabase<InventoryDatabase>): Promise<void> {
+  const tx = db.transaction(["movements", "outbox", "settings"], "readwrite");
+  await runWriteTransaction(tx, async () => {
+    const settings = tx.objectStore("settings");
+    if ((await settings.get(salesGstMigrationKey))?.value === "1") return;
+
+    const movements = tx.objectStore("movements");
+    const outbox = tx.objectStore("outbox");
+    const [storedMovements, outboxRows, outboxKeys] = await Promise.all([
+      movements.getAll(),
+      outbox.getAll(),
+      outbox.getAllKeys(),
+    ]);
+    const movementById = new Map<string, LocalMovement>();
+    for (const stored of storedMovements) {
+      if (stored.type !== "out") continue;
+      const lines = normalizeSalesLines(stored.type, stored.lines);
+      const updated = {
+        ...stored,
+        lines,
+        total: movementTotal(lines, stored.type),
+      };
+      movementById.set(stored.id, updated);
+      await movements.put(updated);
+    }
+
+    for (let index = 0; index < outboxRows.length; index += 1) {
+      const row = outboxRows[index];
+      const key = outboxKeys[index];
+      if (typeof key !== "number" || row.operation !== "movement" || !isRecord(row.payload)) continue;
+      const movement = movementById.get(row.entityId);
+      if (!movement) continue;
+      await outbox.put({
+        ...row,
+        payload: { ...row.payload, total: movement.total, lines: movement.lines },
+      }, key);
+    }
+    await settings.put({ key: salesGstMigrationKey, value: "1" });
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -123,7 +345,8 @@ async function getData(db?: IDBPDatabase<InventoryDatabase>): Promise<LocalInven
   await tx.done;
   return {
     products: products.sort((a, b) => a.name.localeCompare(b.name)),
-    movements: movements.sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id)),
+    movements: movements.map(normalizeStoredMovement)
+      .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id)),
   };
 }
 
@@ -270,13 +493,73 @@ async function addProduct(input: LocalProductInput): Promise<LocalInventoryData>
   return getData(db);
 }
 
+async function updateProduct(id: string, input: LocalProductInput): Promise<LocalInventoryData> {
+  const productId = requiredText(id, "Product ID");
+  const unit = requiredText(input.unit, "Unit");
+  const db = await openInventoryDatabase();
+  const tx = db.transaction(["products", "movements", "outbox"], "readwrite");
+  await runWriteTransaction(tx, async () => {
+    const products = tx.objectStore("products");
+    const existing = await products.get(productId);
+    if (!existing) throw new Error("The product to edit was not found.");
+    if (unit !== existing.unit) {
+      const movements = await tx.objectStore("movements").getAll();
+      const hasHistory = movements.some((movement) =>
+        movement.lines.some((line) => line.productId === productId),
+      );
+      if (existing.stock > 0 || hasHistory) {
+        throw new Error("The stock unit cannot be changed after stock has been recorded.");
+      }
+    }
+    const gstRate = finiteNumber(input.gstRate ?? 0, "GST rate");
+    if (gstRate > 100) throw new Error("GST rate must not exceed 100 percent.");
+    const purchaseRate = finiteNumber(input.purchaseRate ?? existing.purchaseRate, "Purchase rate");
+    const saleRate = finiteNumber(input.saleRate ?? existing.saleRate, "Sale rate");
+    const product: LocalProduct = {
+      ...existing,
+      name: requiredText(input.name, "Product name"),
+      hsn: typeof input.hsn === "string" ? input.hsn.trim() : "",
+      unit,
+      piecesPerBox: validatePiecesPerBox(input.piecesPerBox, unit),
+      gstRate,
+      minStock: finiteNumber(input.minStock, "Reorder level"),
+      purchaseRate,
+      saleRate,
+      syncStatus: "pending",
+    };
+    await products.put(product);
+    await tx.objectStore("outbox").add({
+      operation: "product",
+      entityId: product.id,
+      payload: {
+        id: product.id,
+        name: product.name,
+        hsn: product.hsn,
+        unit: product.unit,
+        piecesPerBox: product.piecesPerBox,
+        gstRate: product.gstRate,
+        minStock: product.minStock,
+        purchaseRate: product.purchaseRate,
+        saleRate: product.saleRate,
+        replaceExisting: true,
+      },
+      status: "pending",
+      error: null,
+      createdAt: new Date().toISOString(),
+    });
+  });
+  return getData(db);
+}
+
 async function recordMovement(
   type: StockMovementType,
   input: LocalMovementInput,
 ): Promise<LocalInventoryData> {
   if (type !== "in" && type !== "out") throw new Error("Movement type must be stock in or stock out.");
   const date = requiredText(input.date, "Date");
-  const lines = normalizeLines(input.lines);
+  const lines = normalizeSalesLines(type, normalizeLines(input.lines));
+  const total = movementTotal(lines, type);
+  const payment = normalizeMovementPayment(input, total);
   const movement: LocalMovement = {
     id: crypto.randomUUID(),
     type,
@@ -284,8 +567,11 @@ async function recordMovement(
     reference: typeof input.reference === "string" ? input.reference.trim() : "",
     party: typeof input.party === "string" ? input.party.trim() : "",
     partyState: typeof input.partyState === "string" ? input.partyState.trim() : "",
+    consignee: typeof input.consignee === "string" ? input.consignee.trim() : "",
+    ...payment,
+    paymentHistory: appendPaymentHistory([], payment.amountPaid, input, payment, date),
     lines,
-    total: movementTotal(lines),
+    total,
     syncStatus: "pending",
   };
   const requested = new Map<string, number>();
@@ -323,7 +609,7 @@ async function recordMovement(
         stock: product.stock + (type === "in" ? quantity : -quantity),
         ...(type === "in"
           ? isOpeningStockMovement(movement) ? {} : { purchaseRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }
-          : { saleRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }),
+          : { saleRate: latestLine.rate }),
       });
     }
     await tx.objectStore("outbox").add({
@@ -336,6 +622,22 @@ async function recordMovement(
         reference: movement.reference,
         party: movement.party,
         partyState: movement.partyState,
+        consignee: movement.consignee,
+        paymentMode: movement.paymentMode,
+        otherPaymentMethod: movement.otherPaymentMethod,
+        amountPaid: movement.amountPaid,
+        paymentHistory: movement.paymentHistory,
+        creditNoteNo: movement.creditNoteNo,
+        eWayBillNo: movement.eWayBillNo,
+        originalInvoiceNo: movement.originalInvoiceNo,
+        originalInvoiceDate: movement.originalInvoiceDate,
+        otherReferences: movement.otherReferences,
+        buyerOrderNo: movement.buyerOrderNo,
+        buyerOrderDate: movement.buyerOrderDate,
+        dispatchDocNo: movement.dispatchDocNo,
+        dispatchedThrough: movement.dispatchedThrough,
+        destination: movement.destination,
+        termsOfDelivery: movement.termsOfDelivery,
         total: movement.total,
         lines: movement.lines,
       },
@@ -353,14 +655,16 @@ async function updateMovement(
 ): Promise<LocalInventoryData> {
   const movementId = requiredText(id, "Movement ID");
   const date = requiredText(input.date, "Date");
-  const lines = normalizeLines(input.lines);
+  const inputLines = normalizeLines(input.lines);
   const db = await openInventoryDatabase();
   const tx = db.transaction(["products", "movements", "outbox"], "readwrite");
   const products = tx.objectStore("products");
   const movements = tx.objectStore("movements");
   await runWriteTransaction(tx, async () => {
-    const previous = await movements.get(movementId);
-    if (!previous) throw new Error("The movement to edit was not found.");
+    const storedPrevious = await movements.get(movementId);
+    if (!storedPrevious) throw new Error("The movement to edit was not found.");
+    const previous = normalizeStoredMovement(storedPrevious);
+    const lines = normalizeSalesLines(previous.type, inputLines);
     const affected = new Map<string, number>();
     for (const line of previous.lines) {
       affected.set(line.productId, (affected.get(line.productId) ?? 0)
@@ -385,14 +689,34 @@ async function updateMovement(
     const reference = typeof input.reference === "string" ? input.reference.trim() : "";
     const party = typeof input.party === "string" ? input.party.trim() : "";
     const partyState = typeof input.partyState === "string" ? input.partyState.trim() : "";
+    const consignee = typeof input.consignee === "string" ? input.consignee.trim() : "";
+    const total = movementTotal(lines, previous.type);
+    const previousAmountPaid = previous.amountPaid ?? 0;
+    const amountPaid = input.amountPaid ?? previousAmountPaid;
+    const payment = normalizeMovementPayment(
+      { ...previous, ...input, amountPaid },
+      total,
+      previousAmountPaid,
+      amountPaid <= previousAmountPaid + 1e-8,
+    );
+    const paymentHistory = appendAccountPayment(appendBalanceAdjustment(appendPaymentHistory(
+      previous.paymentHistory,
+      payment.amountPaid - previousAmountPaid,
+      input,
+      payment,
+      date,
+    ), input.balanceAdjustment), input.accountPayment);
     const movement: LocalMovement = {
       ...previous,
       date,
       reference,
       party,
       partyState,
+      consignee,
+      ...payment,
+      paymentHistory,
       lines,
-      total: movementTotal(lines),
+      total,
       syncStatus: "pending",
     };
     await movements.put(movement);
@@ -405,7 +729,7 @@ async function updateMovement(
           ...product,
           ...(previous.type === "in"
             ? { purchaseRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }
-            : { saleRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }),
+            : { saleRate: latestLine.rate }),
         });
       }
     }
@@ -426,6 +750,22 @@ async function updateMovement(
       reference: movement.reference,
       party: movement.party,
       partyState: movement.partyState,
+      consignee: movement.consignee,
+      paymentMode: movement.paymentMode,
+      otherPaymentMethod: movement.otherPaymentMethod,
+      amountPaid: movement.amountPaid,
+      paymentHistory: movement.paymentHistory,
+      creditNoteNo: movement.creditNoteNo,
+      eWayBillNo: movement.eWayBillNo,
+      originalInvoiceNo: movement.originalInvoiceNo,
+      originalInvoiceDate: movement.originalInvoiceDate,
+      otherReferences: movement.otherReferences,
+      buyerOrderNo: movement.buyerOrderNo,
+      buyerOrderDate: movement.buyerOrderDate,
+      dispatchDocNo: movement.dispatchDocNo,
+      dispatchedThrough: movement.dispatchedThrough,
+      destination: movement.destination,
+      termsOfDelivery: movement.termsOfDelivery,
       total: movement.total,
       lines: movement.lines,
       replaceExisting: true,
@@ -518,7 +858,8 @@ function movementFromPayload(
 ): LocalMovement {
   const type = payload.type;
   if (type !== "in" && type !== "out") throw new Error("A queued movement has an invalid type.");
-  const lines = normalizeLines(payload.lines);
+  const lines = normalizeSalesLines(type, normalizeLines(payload.lines));
+  const total = movementTotal(lines, type);
   return {
     id,
     type,
@@ -526,8 +867,11 @@ function movementFromPayload(
     reference: typeof payload.reference === "string" ? payload.reference : "",
     party: typeof payload.party === "string" ? payload.party : "",
     partyState: typeof payload.partyState === "string" ? payload.partyState : "",
+    consignee: typeof payload.consignee === "string" ? payload.consignee : "",
+    ...normalizeMovementPayment(payload, total, Math.round(total), true),
+    paymentHistory: normalizePaymentHistory(payload.paymentHistory),
     lines,
-    total: movementTotal(lines),
+    total,
     syncStatus: status,
   };
 }
@@ -552,13 +896,32 @@ async function replaceFromCloud(snapshot: CloudSnapshot): Promise<LocalInventory
     await Promise.all([products.clear(), movements.clear()]);
     for (const product of snapshot.products) await products.put({ ...product, syncStatus: "synced" });
     const cloudMovementIds = new Set(snapshot.movements.map((movement) => movement.id));
-    for (const movement of snapshot.movements) await movements.put({ ...movement, syncStatus: "synced" });
+    for (const movement of snapshot.movements) {
+      await movements.put({ ...normalizeStoredMovement(movement), syncStatus: "synced" });
+    }
 
     for (const item of queued) {
       if (item.operation === "product") {
         const existing = await products.get(item.entityId);
         if (existing) {
-          await outbox.put({ ...item, status: "synced", error: null }, item.id);
+          if (item.payload.replaceExisting !== true) {
+            await outbox.put({ ...item, status: "synced", error: null }, item.id);
+            continue;
+          }
+          if (!isRecord(item.payload)) throw new Error("A queued product edit has invalid data.");
+          const edited = productFromPayload(item.payload, item.entityId, item.status);
+          await products.put({
+            ...existing,
+            name: edited.name,
+            hsn: edited.hsn,
+            unit: edited.unit,
+            piecesPerBox: edited.piecesPerBox,
+            gstRate: edited.gstRate,
+            minStock: edited.minStock,
+            purchaseRate: edited.purchaseRate,
+            saleRate: edited.saleRate,
+            syncStatus: item.status,
+          });
           continue;
         }
         if (!isRecord(item.payload)) throw new Error("A queued product has invalid data.");
@@ -651,7 +1014,7 @@ async function replaceFromCloud(snapshot: CloudSnapshot): Promise<LocalInventory
           stock: product.stock + (movement.type === "in" ? quantity : -quantity),
           ...(movement.type === "in"
             ? isOpeningStockMovement(movement) ? {} : { purchaseRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }
-            : { saleRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }),
+            : { saleRate: latestLine.rate }),
         });
       }
     }
@@ -689,11 +1052,12 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
       throw new Error("A previous movement has an invalid type.");
     }
     const type: StockMovementType = entry.type;
-    const lines = normalizeLines(entry.lines).map((line) => {
+    const lines = normalizeSalesLines(type, normalizeLines(entry.lines)).map((line) => {
       const productId = productIds.get(line.productId);
       if (!productId) throw new Error("A previous movement refers to a product that does not exist.");
       return { ...line, productId };
     });
+    const total = movementTotal(lines, type);
     return {
       id: crypto.randomUUID(),
       type,
@@ -701,8 +1065,10 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
       reference: typeof entry.reference === "string" ? entry.reference : "",
       party: typeof entry.party === "string" ? entry.party : "",
       partyState: typeof entry.partyState === "string" ? entry.partyState : "",
+      consignee: typeof entry.consignee === "string" ? entry.consignee : "",
+      ...normalizeMovementPayment(entry, total, Math.round(total), true),
       lines,
-      total: movementTotal(lines),
+      total,
       syncStatus: "pending" as const,
     };
   });
@@ -759,7 +1125,7 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
           stock: product.stock + (movement.type === "in" ? quantity : -quantity),
           ...(movement.type === "in"
             ? isOpeningStockMovement(movement) ? {} : { purchaseRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }
-            : { saleRate: latestLine.rate, gstRate: latestLine.gstRate ?? 0 }),
+            : { saleRate: latestLine.rate }),
         });
       }
       await tx.objectStore("outbox").add({
@@ -772,6 +1138,21 @@ async function importLegacyData(value: unknown): Promise<LocalInventoryData> {
           reference: movement.reference,
           party: movement.party,
           partyState: movement.partyState,
+          consignee: movement.consignee,
+          paymentMode: movement.paymentMode,
+          otherPaymentMethod: movement.otherPaymentMethod,
+          amountPaid: movement.amountPaid,
+          creditNoteNo: movement.creditNoteNo,
+          eWayBillNo: movement.eWayBillNo,
+          originalInvoiceNo: movement.originalInvoiceNo,
+          originalInvoiceDate: movement.originalInvoiceDate,
+          otherReferences: movement.otherReferences,
+          buyerOrderNo: movement.buyerOrderNo,
+          buyerOrderDate: movement.buyerOrderDate,
+          dispatchDocNo: movement.dispatchDocNo,
+          dispatchedThrough: movement.dispatchedThrough,
+          destination: movement.destination,
+          termsOfDelivery: movement.termsOfDelivery,
           total: movement.total,
           lines: movement.lines,
         },
@@ -799,6 +1180,7 @@ export async function createWebStockApi(): Promise<StockApi> {
       config: await getConfig(),
     }),
     addProduct,
+    updateProduct,
     recordMovement,
     updateMovement,
     saveCloudConfig,
